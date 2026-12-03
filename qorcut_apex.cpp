@@ -1724,6 +1724,397 @@ QORCUT_EXPORT const double* qorcut_apex_get_stats_ptr() {
     return &qorcut_apex::g_engine.stats.render_ms;
 }
 
+
+// ============================================================================
+// Qorcut-Apex v2 Mesh-to-Mesh Boolean Bridge for Three.js Studio (9.html)
+// Exact C ABI: _qorcut_alloc, _qorcut_free, _qorcut_boolean, _qorcut_out_*
+// ============================================================================
+
+namespace qorcut_apex {
+
+static inline bool aabb_overlap(
+    const BVHNode& a, float bx0, float by0, float bz0, float bx1, float by1, float bz1
+) {
+    return a.min_x <= bx1 && a.max_x >= bx0 &&
+           a.min_y <= by1 && a.max_y >= by0 &&
+           a.min_z <= bz1 && a.max_z >= bz0;
+}
+
+static inline void query_bvh_aabb(
+    const MeshAsset& m,
+    float x0, float y0, float z0, float x1, float y1, float z1,
+    std::vector<uint32_t>& out_tris
+) {
+    out_tris.clear();
+    if (!m.valid || m.nodes.empty()) return;
+    if (!aabb_overlap(m.nodes[0], x0, y0, z0, x1, y1, z1)) return;
+    uint32_t stack[64];
+    int sp = 0;
+    stack[sp++] = 0;
+    while (sp > 0) {
+        const BVHNode& nd = m.nodes[stack[--sp]];
+        if (nd.count > 0) {
+            for (uint32_t i = 0; i < nd.count; ++i) {
+                out_tris.push_back(m.tri_indices[nd.left_or_first + i]);
+            }
+        } else {
+            uint32_t l = nd.left_or_first;
+            uint32_t r = l + 1;
+            if (aabb_overlap(m.nodes[l], x0, y0, z0, x1, y1, z1) && sp < 63) stack[sp++] = l;
+            if (aabb_overlap(m.nodes[r], x0, y0, z0, x1, y1, z1) && sp < 63) stack[sp++] = r;
+        }
+    }
+}
+
+// Point-in-Mesh classification using Qorcut-Apex v2's 5-way router:
+// - CLOSED_MANIFOLD -> Single-Hit Woop+SoS Signed Winding Count
+// - OPEN_HOLEY_ANTIPODAL -> Exact Antipodal Boundary-Integral GWN
+// - ZERO_THICKNESS_SHEET -> Closest/Projected Sheet Face Normal Half-Space
+// - DISCONNECTED_SOUP_FWN -> Direct Solid-Angle GWN
+static inline bool classify_point_apex(const MeshAsset& m, const Vec3& q, double* out_signed_hint = nullptr) {
+    if (!m.valid || m.tris.empty()) return false;
+
+    if (m.mesh_class == MeshClass::ZERO_THICKNESS_SHEET) {
+        // Find nearest triangle on sheet to q (via BVH-pruned or direct for small sheets)
+        double best_d2 = 1e30;
+        double best_side = -1.0;
+        // Raycast along sheet's average normal first for O(log F) speed
+        Vec3 avg_n(0, 0, 0);
+        for (size_t i = 0; i < m.tris.size(); i += std::max<size_t>(1, m.tris.size() / 64)) {
+            avg_n = avg_n + m.tris[i].n * m.tris[i].area;
+        }
+        Vec3 dir = normalize(avg_n);
+        WoopRay wr = make_woop_ray(q, dir);
+        static thread_local std::vector<MeshHit> hits;
+        collect_bvh_hits(m, wr, hits);
+        if (!hits.empty()) {
+            double best_abs_t = 1e30;
+            for (const auto& h : hits) {
+                if (std::abs(h.t) < best_abs_t) {
+                    best_abs_t = std::abs(h.t);
+                    Vec3 hp = q + dir * h.t;
+                    best_side = dot(q - hp, h.n);
+                }
+            }
+            if (out_signed_hint) *out_signed_hint = best_side;
+            return best_side > 0.0;
+        }
+        // Fallback: closest triangle centroid
+        for (const auto& tr : m.tris) {
+            Vec3 c = (m.verts[tr.v0] + m.verts[tr.v1] + m.verts[tr.v2]) * (1.0 / 3.0);
+            Vec3 d = q - c;
+            double d2 = dot(d, d);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_side = dot(d, tr.n);
+            }
+        }
+        if (out_signed_hint) *out_signed_hint = best_side;
+        return best_side > 0.0;
+    }
+
+    // Fast AABB rejection for closed/open solids
+    if (q.x < m.bmin.x - 1e-6 || q.x > m.bmax.x + 1e-6 ||
+        q.y < m.bmin.y - 1e-6 || q.y > m.bmax.y + 1e-6 ||
+        q.z < m.bmin.z - 1e-6 || q.z > m.bmax.z + 1e-6) {
+        return false;
+    }
+
+    if (m.mesh_class == MeshClass::OPEN_HOLEY_ANTIPODAL) {
+        return eval_antipodal_gwn(m, q) > 0.5;
+    }
+    if (m.mesh_class == MeshClass::DISCONNECTED_SOUP_FWN) {
+        return eval_direct_gwn_soup(m, q) > 0.5;
+    }
+
+    // CLOSED_MANIFOLD (and UNORIENTED_WARNING): Single-Hit Woop+SoS Signed Winding Count
+    static const Vec3 pole = normalize({0.5773502691896257, 0.7130240959321582, 0.3977399572112641});
+    WoopRay wr = make_woop_ray(q, pole);
+    static thread_local std::vector<MeshHit> hits;
+    collect_bvh_hits(m, wr, hits);
+    int w = 0;
+    for (const auto& h : hits) {
+        if (h.t > 0.0) {
+            // h.sign == -1 means dot(pole, n) > 0 (exiting solid -> +1 winding)
+            w += (h.sign < 0) ? +1 : -1;
+        }
+    }
+    return w > 0;
+}
+
+static inline bool tri_tri_intersect_test(
+    const Vec3& a0, const Vec3& a1, const Vec3& a2, const Vec3& na,
+    const Vec3& b0, const Vec3& b1, const Vec3& b2, const Vec3& nb
+) {
+    // Reject if all vertices of A are strictly on one side of plane B
+    double da0 = dot(a0 - b0, nb), da1 = dot(a1 - b0, nb), da2 = dot(a2 - b0, nb);
+    const double eps = 1e-9;
+    if ((da0 > eps && da1 > eps && da2 > eps) || (da0 < -eps && da1 < -eps && da2 < -eps)) return false;
+    // Reject if all vertices of B are strictly on one side of plane A
+    double db0 = dot(b0 - a0, na), db1 = dot(b1 - a0, na), db2 = dot(b2 - a0, na);
+    if ((db0 > eps && db1 > eps && db2 > eps) || (db0 < -eps && db1 < -eps && db2 < -eps)) return false;
+    // Reject coplanar (handled by point-in-solid tie-breaker)
+    if (std::abs(da0) <= eps && std::abs(da1) <= eps && std::abs(da2) <= eps) return false;
+    return true;
+}
+
+struct Poly3 {
+    std::vector<Vec3> v;
+};
+
+// Split a convex polygon by plane (p0, n) into positive and negative halves
+static inline bool split_poly_by_plane(
+    const Poly3& poly, const Vec3& p0, const Vec3& n,
+    Poly3& out_pos, Poly3& out_neg
+) {
+    const size_t N = poly.v.size();
+    if (N < 3) return false;
+    static thread_local std::vector<double> d;
+    d.resize(N);
+    int npos = 0, nneg = 0;
+    const double eps = 1e-9;
+    for (size_t i = 0; i < N; ++i) {
+        d[i] = dot(poly.v[i] - p0, n);
+        if (d[i] > eps) npos++;
+        else if (d[i] < -eps) nneg++;
+    }
+    if (npos == 0 || nneg == 0) return false;
+
+    out_pos.v.clear();
+    out_neg.v.clear();
+    for (size_t i = 0; i < N; ++i) {
+        size_t j = (i + 1) % N;
+        const Vec3& a = poly.v[i];
+        const Vec3& b = poly.v[j];
+        double da = d[i], db = d[j];
+        if (da >= -eps) out_pos.v.push_back(a);
+        if (da <=  eps) out_neg.v.push_back(a);
+        if ((da > eps && db < -eps) || (da < -eps && db > eps)) {
+            double t = da / (da - db);
+            Vec3 m = a + (b - a) * t;
+            out_pos.v.push_back(m);
+            out_neg.v.push_back(m);
+        }
+    }
+    return out_pos.v.size() >= 3 && out_neg.v.size() >= 3;
+}
+
+struct BooleanSession {
+    std::vector<float> out_verts;
+    std::vector<uint32_t> out_tris;
+    double last_ms = 0.0;
+    int32_t boundary_edges = 0;
+    int32_t nonmanifold_edges = 0;
+    double skipped_pct = 0.0;
+
+    void reset() {
+        out_verts.clear();
+        out_tris.clear();
+    }
+
+    int run_boolean(
+        const float* vA, int nVA, const uint32_t* tA, int nTA,
+        const float* vB, int nVB, const uint32_t* tB, int nTB,
+        int op // 0=UNION, 1=SUBTRACT (A-B), 2=INTERSECT
+    ) {
+#ifndef __EMSCRIPTEN__
+        auto ts0 = std::chrono::steady_clock::now();
+#endif
+        reset();
+        if (!vA || !tA || nTA <= 0 || !vB || !tB || nTB <= 0) return -1;
+
+        auto unpack_indexed = [](const float* v, int nV, const uint32_t* t, int nT, std::vector<float>& raw) {
+            raw.resize(static_cast<size_t>(nT) * 9u);
+            for (int i = 0; i < nT; ++i) {
+                uint32_t i0 = t[i * 3 + 0], i1 = t[i * 3 + 1], i2 = t[i * 3 + 2];
+                if (i0 >= static_cast<uint32_t>(nV) || i1 >= static_cast<uint32_t>(nV) || i2 >= static_cast<uint32_t>(nV)) continue;
+                for (int k = 0; k < 3; ++k) {
+                    raw[i * 9 + 0 + k] = v[i0 * 3 + k];
+                    raw[i * 9 + 3 + k] = v[i1 * 3 + k];
+                    raw[i * 9 + 6 + k] = v[i2 * 3 + k];
+                }
+            }
+        };
+
+        std::vector<float> rawA, rawB;
+        unpack_indexed(vA, nVA, tA, nTA, rawA);
+        unpack_indexed(vB, nVB, tB, nTB, rawB);
+
+        MeshAsset mA, mB;
+        build_mesh_asset(mA, rawA.data(), nTA, 0x60A5FA, false);
+        build_mesh_asset(mB, rawB.data(), nTB, 0xF97316, false);
+        if (!mA.valid || !mB.valid) return -2;
+
+        double diag = std::max({
+            mA.bound_r + mB.bound_r, 1e-6
+        });
+        double weld_eps = diag * 1e-5;
+        double inv_weld = 1.0 / weld_eps;
+        std::unordered_map<QuantKey, uint32_t, QuantKeyHash> out_vmap;
+        out_vmap.reserve(static_cast<size_t>(mA.tris.size() + mB.tris.size()) * 2u);
+
+        auto emit_tri = [&](const Vec3& a, const Vec3& b, const Vec3& c, bool flip) {
+            Vec3 e1 = b - a, e2 = c - a;
+            Vec3 cr = cross(e1, e2);
+            if (dot(cr, cr) <= 1e-24) return;
+            auto get_v = [&](const Vec3& p) -> uint32_t {
+                QuantKey k{
+                    static_cast<int64_t>(std::llround(p.x * inv_weld)),
+                    static_cast<int64_t>(std::llround(p.y * inv_weld)),
+                    static_cast<int64_t>(std::llround(p.z * inv_weld))
+                };
+                auto it = out_vmap.find(k);
+                if (it != out_vmap.end()) return it->second;
+                uint32_t id = static_cast<uint32_t>(out_verts.size() / 3u);
+                out_verts.push_back(static_cast<float>(p.x));
+                out_verts.push_back(static_cast<float>(p.y));
+                out_verts.push_back(static_cast<float>(p.z));
+                out_vmap.emplace(k, id);
+                return id;
+            };
+            uint32_t ia = get_v(a), ib = get_v(b), ic = get_v(c);
+            if (ia == ib || ib == ic || ic == ia) return;
+            if (!flip) {
+                out_tris.push_back(ia); out_tris.push_back(ib); out_tris.push_back(ic);
+            } else {
+                out_tris.push_back(ia); out_tris.push_back(ic); out_tris.push_back(ib);
+            }
+        };
+
+        size_t total_checked = 0, total_skipped = 0;
+        std::vector<uint32_t> cands;
+        std::vector<Poly3> polys, next_polys;
+
+        auto process_side = [&](const MeshAsset& src, const MeshAsset& other, bool keep_inside, bool flip_out, bool is_cutter_sheet_cap) {
+            for (uint32_t i = 0; i < src.tris.size(); ++i) {
+                total_checked++;
+                const WeldedTri& tr = src.tris[i];
+                const Vec3& a = src.verts[tr.v0];
+                const Vec3& b = src.verts[tr.v1];
+                const Vec3& c = src.verts[tr.v2];
+
+                float x0 = static_cast<float>(next_down(std::min({a.x, b.x, c.x})));
+                float y0 = static_cast<float>(next_down(std::min({a.y, b.y, c.y})));
+                float z0 = static_cast<float>(next_down(std::min({a.z, b.z, c.z})));
+                float x1 = static_cast<float>(next_up(std::max({a.x, b.x, c.x})));
+                float y1 = static_cast<float>(next_up(std::max({a.y, b.y, c.y})));
+                float z1 = static_cast<float>(next_up(std::max({a.z, b.z, c.z})));
+
+                query_bvh_aabb(other, x0, y0, z0, x1, y1, z1, cands);
+                if (cands.empty()) {
+                    total_skipped++;
+                    Vec3 cent = (a + b + c) * (1.0 / 3.0);
+                    bool in_other = classify_point_apex(other, cent);
+                    if (in_other == keep_inside) emit_tri(a, b, c, flip_out);
+                    continue;
+                }
+
+                // Surgical plane-clipping along intersecting triangles of `other`
+                polys.clear();
+                polys.push_back({{a, b, c}});
+                for (uint32_t oi : cands) {
+                    const WeldedTri& otr = other.tris[oi];
+                    const Vec3& ob0 = other.verts[otr.v0];
+                    const Vec3& ob1 = other.verts[otr.v1];
+                    const Vec3& ob2 = other.verts[otr.v2];
+                    if (!tri_tri_intersect_test(a, b, c, tr.n, ob0, ob1, ob2, otr.n)) continue;
+                    next_polys.clear();
+                    for (const auto& p : polys) {
+                        Poly3 ppos, pneg;
+                        if (split_poly_by_plane(p, ob0, otr.n, ppos, pneg)) {
+                            next_polys.push_back(std::move(ppos));
+                            next_polys.push_back(std::move(pneg));
+                        } else {
+                            next_polys.push_back(p);
+                        }
+                    }
+                    polys.swap(next_polys);
+                    if (polys.size() > 64) break; // Safety cap against pathological coplanar fans
+                }
+
+                for (const auto& p : polys) {
+                    if (p.v.size() < 3) continue;
+                    for (size_t k = 1; k + 1 < p.v.size(); ++k) {
+                        const Vec3& p0 = p.v[0];
+                        const Vec3& p1 = p.v[k];
+                        const Vec3& p2 = p.v[k + 1];
+                        Vec3 cent = (p0 + p1 + p2) * (1.0 / 3.0);
+                        // Slight normal offset avoids grazing/coplanar boundary ambiguity
+                        Vec3 probe = cent + tr.n * (is_cutter_sheet_cap ? 0.0 : (keep_inside ? -1e-6 * diag : 1e-6 * diag));
+                        bool in_other = classify_point_apex(other, probe);
+                        if (in_other == keep_inside) emit_tri(p0, p1, p2, flip_out);
+                    }
+                }
+            }
+        };
+
+        if (op == 1) {
+            // SUBTRACT (A - B): Keep A outside B, plus B inside A (flipped)
+            process_side(mA, mB, false, false, false);
+            process_side(mB, mA, true, true, mB.mesh_class == MeshClass::ZERO_THICKNESS_SHEET);
+        } else if (op == 0) {
+            // UNION (A | B): Keep A outside B, plus B outside A
+            process_side(mA, mB, false, false, false);
+            process_side(mB, mA, false, false, false);
+        } else {
+            // INTERSECT (A & B): Keep A inside B, plus B inside A
+            process_side(mA, mB, true, false, false);
+            process_side(mB, mA, true, false, false);
+        }
+
+        // Compute output edge telemetry (B & NM) in O(E)
+        std::unordered_map<uint64_t, uint32_t> oemap;
+        size_t nOutT = out_tris.size() / 3u;
+        oemap.reserve(nOutT * 2u);
+        for (size_t i = 0; i < nOutT; ++i) {
+            uint32_t u = out_tris[i * 3 + 0], v = out_tris[i * 3 + 1], w = out_tris[i * 3 + 2];
+            oemap[pack_edge(u, v)]++;
+            oemap[pack_edge(v, w)]++;
+            oemap[pack_edge(w, u)]++;
+        }
+        boundary_edges = 0;
+        nonmanifold_edges = 0;
+        for (const auto& kv : oemap) {
+            if (kv.second == 1) boundary_edges++;
+            else if (kv.second > 2) nonmanifold_edges++;
+        }
+        skipped_pct = total_checked > 0 ? (100.0 * static_cast<double>(total_skipped) / static_cast<double>(total_checked)) : 0.0;
+
+#ifndef __EMSCRIPTEN__
+        auto ts1 = std::chrono::steady_clock::now();
+        last_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+#else
+        last_ms = 0.0;
+#endif
+        return 0;
+    }
+};
+
+static BooleanSession g_bool;
+
+} // namespace qorcut_apex
+
+QORCUT_EXPORT void* qorcut_alloc(size_t bytes) { return std::malloc(bytes); }
+QORCUT_EXPORT void qorcut_free(void* ptr) { std::free(ptr); }
+
+QORCUT_EXPORT int qorcut_boolean(
+    const float* vA, int nVA, const uint32_t* tA, int nTA,
+    const float* vB, int nVB, const uint32_t* tB, int nTB,
+    int op
+) {
+    return qorcut_apex::g_bool.run_boolean(vA, nVA, tA, nTA, vB, nVB, tB, nTB, op);
+}
+
+QORCUT_EXPORT int qorcut_out_vert_count() { return static_cast<int>(qorcut_apex::g_bool.out_verts.size() / 3u); }
+QORCUT_EXPORT int qorcut_out_tri_count() { return static_cast<int>(qorcut_apex::g_bool.out_tris.size() / 3u); }
+QORCUT_EXPORT const float* qorcut_out_verts_ptr() { return qorcut_apex::g_bool.out_verts.data(); }
+QORCUT_EXPORT const uint32_t* qorcut_out_tris_ptr() { return qorcut_apex::g_bool.out_tris.data(); }
+QORCUT_EXPORT double qorcut_out_last_ms() { return qorcut_apex::g_bool.last_ms; }
+QORCUT_EXPORT int qorcut_out_boundary_edges() { return qorcut_apex::g_bool.boundary_edges; }
+QORCUT_EXPORT int qorcut_out_nonmanifold_edges() { return qorcut_apex::g_bool.nonmanifold_edges; }
+QORCUT_EXPORT double qorcut_out_skipped_pct() { return qorcut_apex::g_bool.skipped_pct; }
+QORCUT_EXPORT void qorcut_reset() { qorcut_apex::g_bool.reset(); }
+
 #ifndef __EMSCRIPTEN__
 static bool load_obj_file(const char* path, std::vector<float>& out_xyz) {
     std::ifstream f(path);
@@ -1830,6 +2221,33 @@ int main(int argc, char** argv) {
                 g_engine.stats.mesh_boundary_edges, cls_names[(int)g_engine.stats.mesh_class],
                 g_engine.stats.mesh_ram_kb, (int)g_engine.stats.hit_pixels);
         }
+    }
+
+    // Phase 2 Mesh-to-Mesh Boolean Bridge Tests (for 9.html Three.js Studio)
+    {
+        auto make_indexed = [](const std::vector<float>& raw, std::vector<float>& v, std::vector<uint32_t>& idx) {
+            v = raw;
+            idx.resize(raw.size() / 3);
+            for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<uint32_t>(i);
+        };
+        std::vector<float> boxRaw, planeRaw, torusRaw, boxCutRaw;
+        append_box_tris(boxRaw, {0, 0, 0}, {0.8, 0.8, 0.8});
+        planeRaw = gen_wavy_sheet_mesh(4, 1.2);
+        torusRaw = gen_torus_mesh(24, 24, 0.68, 0.28);
+        append_box_tris(boxCutRaw, {0.65, 0, 0}, {0.35, 0.5, 0.35});
+
+        std::vector<float> vA, vB; std::vector<uint32_t> tA, tB;
+        make_indexed(boxRaw, vA, tA); make_indexed(planeRaw, vB, tB);
+        int rc1 = qorcut_boolean(vA.data(), (int)vA.size()/3, tA.data(), (int)tA.size()/3,
+                                 vB.data(), (int)vB.size()/3, tB.data(), (int)tB.size()/3, 1);
+        std::printf("9.html Bridge [Cube - Wavy 0-Sheet] -> rc=%d | %.2f ms | tris=%d | B=%d | NM=%d | skip=%.1f%%\n",
+            rc1, qorcut_out_last_ms(), qorcut_out_tri_count(), qorcut_out_boundary_edges(), qorcut_out_nonmanifold_edges(), qorcut_out_skipped_pct());
+
+        make_indexed(torusRaw, vA, tA); make_indexed(boxCutRaw, vB, tB);
+        int rc2 = qorcut_boolean(vA.data(), (int)vA.size()/3, tA.data(), (int)tA.size()/3,
+                                 vB.data(), (int)vB.size()/3, tB.data(), (int)tB.size()/3, 1);
+        std::printf("9.html Bridge [Torus - Box]         -> rc=%d | %.2f ms | tris=%d | B=%d | NM=%d | skip=%.1f%%\n",
+            rc2, qorcut_out_last_ms(), qorcut_out_tri_count(), qorcut_out_boundary_edges(), qorcut_out_nonmanifold_edges(), qorcut_out_skipped_pct());
     }
     return 0;
 }
