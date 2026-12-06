@@ -41,7 +41,7 @@
 
 namespace qorcut {
 
-static constexpr int32_t kVersion = 40000; // v4.0.0
+static constexpr int32_t kVersion = 40100; // v4.1.0 (Local Seam Fillet + Live Post-Cut Slider)
 static constexpr double kPi = 3.14159265358979323846;
 
 struct Vec2 {
@@ -1719,7 +1719,8 @@ static Mesh runOpenSheetVsOpenSheet(const Mesh& A, const Mesh& B, OpCode op, dou
 // ============================================================================
 static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
                        const SolidAccel* cachedAccelA = nullptr,
-                       const SolidAccel* cachedAccelB = nullptr) {
+                       const SolidAccel* cachedAccelB = nullptr,
+                       std::vector<uint8_t>* outTriSrc = nullptr) {
     Mesh out;
     if (A.tris.empty()) return (op == OP_UNION) ? B : out;
     if (B.tris.empty()) return (op == OP_INTERSECT) ? out : A;
@@ -1833,23 +1834,33 @@ static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
 
     out.tris.reserve(A.tris.size() + bActive.size() * 2);
 
+    if (outTriSrc) {
+        outTriSrc->clear();
+        outTriSrc->reserve(A.tris.size() + bActive.size() * 2);
+    }
+
+    auto emitOut = [&](const Tri& t, uint8_t srcTag) {
+        out.tris.push_back(t);
+        if (outTriSrc) outTriSrc->push_back(srcTag);
+    };
+
     auto keepAClass = [&](const Tri& st, PointClass cls) {
         if (op == OP_SUBTRACT) {
-            if (cls == CLS_OUTSIDE || cls == CLS_COPLANAR_OPP) out.tris.push_back(st);
+            if (cls == CLS_OUTSIDE || cls == CLS_COPLANAR_OPP) emitOut(st, 0);
         } else if (op == OP_UNION) {
-            if (cls == CLS_OUTSIDE || cls == CLS_COPLANAR_SAME) out.tris.push_back(st);
+            if (cls == CLS_OUTSIDE || cls == CLS_COPLANAR_SAME) emitOut(st, 0);
         } else {
-            if (cls == CLS_INSIDE || cls == CLS_COPLANAR_SAME) out.tris.push_back(st);
+            if (cls == CLS_INSIDE || cls == CLS_COPLANAR_SAME) emitOut(st, 0);
         }
     };
 
     auto keepBClass = [&](const Tri& st, PointClass cls) {
         if (op == OP_SUBTRACT) {
-            if (cls == CLS_INSIDE) out.tris.push_back(flipTri(st));
+            if (cls == CLS_INSIDE) emitOut(flipTri(st), 1);
         } else if (op == OP_UNION) {
-            if (cls == CLS_OUTSIDE) out.tris.push_back(st);
+            if (cls == CLS_OUTSIDE) emitOut(st, 1);
         } else {
-            if (cls == CLS_INSIDE) out.tris.push_back(st);
+            if (cls == CLS_INSIDE) emitOut(st, 1);
         }
     };
 
@@ -3306,231 +3317,520 @@ static inline double sdfSmoothMin(double a, double b, double k) {
     return b * (1.0 - h) + a * h - k * h * (1.0 - h);
 }
 
+// ============================================================================
+// Qorcut v4.1.0 — Exact Local Seam Fillet (Rolling-Ball Offset-Cut Wedge/Weld)
+// + Persistent CutSession for Live Post-Cut Orange Slider
+// ============================================================================
+struct SeamPoint {
+    Vec3 p;
+    Vec3 nA;
+    Vec3 nB;
+};
+
+struct SeamLoop {
+    std::vector<SeamPoint> pts;
+    bool isConvex = true; // true = ridge (Cut rim -> SUBTRACT wedge), false = valley (Union -> UNION weld)
+    double loopRadius = 0.0;
+};
+
+static inline double len(const Vec3& v) { return std::sqrt(dot(v, v)); }
+
+static inline Vec3 normalizeSafe(const Vec3& v, const Vec3& fallback = {0.0, 1.0, 0.0}) {
+    double l = len(v);
+    if (l < 1e-12) return fallback;
+    return v / l;
+}
+
+static inline Vec3 slerpUnit(const Vec3& a, const Vec3& b, double t) {
+    double d = std::max(-0.9999, std::min(0.9999, dot(a, b)));
+    double theta = std::acos(d);
+    if (theta < 1e-5) return normalizeSafe(a * (1.0 - t) + b * t, a);
+    double s = std::sin(theta);
+    double w0 = std::sin((1.0 - t) * theta) / s;
+    double w1 = std::sin(t * theta) / s;
+    return normalizeSafe(a * w0 + b * w1, a);
+}
+
+static Mesh mirrorMeshX(const Mesh& src) {
+    Mesh out;
+    out.tris.reserve(src.tris.size());
+    for (const auto& t : src.tris) {
+        Vec3 v0{-t.v[0].x, t.v[0].y, t.v[0].z};
+        Vec3 v1{-t.v[2].x, t.v[2].y, t.v[2].z}; // swap v1, v2 to preserve outward winding!
+        Vec3 v2{-t.v[1].x, t.v[1].y, t.v[1].z};
+        pushTri(out, v0, v1, v2);
+    }
+    out.isClosed = src.isClosed;
+    return out;
+}
+
+struct QKey3 {
+    int64_t x, y, z;
+    bool operator==(const QKey3& o) const { return x == o.x && y == o.y && z == o.z; }
+};
+
+struct QKey3Hash {
+    size_t operator()(const QKey3& k) const noexcept {
+        uint64_t h = (uint64_t)k.x * 73856093ULL ^ (uint64_t)k.y * 19349663ULL ^ (uint64_t)k.z * 83492791ULL;
+        h ^= (h >> 33);
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= (h >> 33);
+        return (size_t)h;
+    }
+};
+
+struct EdgeKey64 {
+    int32_t u, v;
+    bool operator==(const EdgeKey64& o) const { return u == o.u && v == o.v; }
+};
+
+struct EdgeKey64Hash {
+    size_t operator()(const EdgeKey64& e) const noexcept {
+        uint64_t k = ((uint64_t)(uint32_t)e.u << 32) | (uint32_t)e.v;
+        k ^= (k >> 33);
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        k ^= (k >> 33);
+        return (size_t)k;
+    }
+};
+
+struct SeamEdge {
+    int32_t u, v;
+    Vec3 nA, nB;
+};
+
+static std::vector<SeamLoop> extractSeamLoops(const Mesh& mesh, const std::vector<uint8_t>& triSrc) {
+    std::vector<SeamLoop> loops;
+    if (mesh.tris.empty() || triSrc.size() != mesh.tris.size()) return loops;
+
+    const double scaleDiag = std::max(0.01, mesh.bounds.diag());
+    const double snapEps = std::max(1e-5, scaleDiag * 2e-5);
+    const double invSnap = 1.0 / snapEps;
+
+    std::unordered_map<QKey3, int32_t, QKey3Hash> vertMap;
+    vertMap.reserve(mesh.tris.size());
+    std::vector<Vec3> verts;
+    verts.reserve(mesh.tris.size());
+
+    auto getVertId = [&](const Vec3& p) -> int32_t {
+        QKey3 k{(int64_t)std::llround(p.x * invSnap),
+                (int64_t)std::llround(p.y * invSnap),
+                (int64_t)std::llround(p.z * invSnap)};
+        auto it = vertMap.find(k);
+        if (it != vertMap.end()) return it->second;
+        int32_t id = (int32_t)verts.size();
+        vertMap.emplace(k, id);
+        verts.push_back(p);
+        return id;
+    };
+
+    // Map directed edges of A-triangles (u -> v) to their unit normal
+    std::unordered_map<EdgeKey64, Vec3, EdgeKey64Hash> edgesA;
+    edgesA.reserve(mesh.tris.size());
+
+    for (size_t ti = 0; ti < mesh.tris.size(); ++ti) {
+        if (triSrc[ti] != 0) continue;
+        const Tri& t = mesh.tris[ti];
+        Vec3 n = normalizeSafe(cross(t.v[1] - t.v[0], t.v[2] - t.v[0]));
+        int32_t vid[3] = {getVertId(t.v[0]), getVertId(t.v[1]), getVertId(t.v[2])};
+        for (int e = 0; e < 3; ++e) {
+            int32_t u = vid[e], v = vid[(e + 1) % 3];
+            if (u != v) edgesA[{u, v}] = n;
+        }
+    }
+
+    // Find every directed edge (v -> u) in B-triangles whose opposite (u -> v) exists in A
+    std::vector<SeamEdge> seamEdges;
+    seamEdges.reserve(512);
+    for (size_t ti = 0; ti < mesh.tris.size(); ++ti) {
+        if (triSrc[ti] != 1) continue;
+        const Tri& t = mesh.tris[ti];
+        Vec3 nB = normalizeSafe(cross(t.v[1] - t.v[0], t.v[2] - t.v[0]));
+        int32_t vid[3] = {getVertId(t.v[0]), getVertId(t.v[1]), getVertId(t.v[2])};
+        for (int e = 0; e < 3; ++e) {
+            int32_t bu = vid[e], bv = vid[(e + 1) % 3];
+            if (bu == bv) continue;
+            auto it = edgesA.find({bv, bu}); // opposite edge in A: bv -> bu
+            if (it != edgesA.end()) {
+                seamEdges.push_back({bv, bu, it->second, nB});
+            }
+        }
+    }
+
+    if (seamEdges.size() < 3) return loops;
+
+    // Build adjacency: u -> list of outgoing seamEdge indices
+    std::unordered_map<int32_t, std::vector<int32_t>> outAdj;
+    outAdj.reserve(seamEdges.size());
+    for (int32_t i = 0; i < (int32_t)seamEdges.size(); ++i) {
+        outAdj[seamEdges[i].u].push_back(i);
+    }
+
+    std::vector<uint8_t> used(seamEdges.size(), 0);
+    std::vector<std::vector<int32_t>> rawChains;
+
+    for (int32_t startIdx = 0; startIdx < (int32_t)seamEdges.size(); ++startIdx) {
+        if (used[startIdx]) continue;
+        std::vector<int32_t> chain;
+        int32_t cur = startIdx;
+        int32_t startVert = seamEdges[cur].u;
+
+        while (cur >= 0 && !used[cur]) {
+            used[cur] = 1;
+            chain.push_back(cur);
+            int32_t nextV = seamEdges[cur].v;
+            if (nextV == startVert) break;
+
+            int32_t bestNext = -1;
+            auto it = outAdj.find(nextV);
+            if (it != outAdj.end()) {
+                Vec3 prevDir = normalizeSafe(verts[seamEdges[cur].v] - verts[seamEdges[cur].u]);
+                double bestDot = -2.0;
+                for (int32_t cand : it->second) {
+                    if (used[cand]) continue;
+                    Vec3 candDir = normalizeSafe(verts[seamEdges[cand].v] - verts[seamEdges[cand].u]);
+                    double d = dot(prevDir, candDir);
+                    if (d > bestDot) {
+                        bestDot = d;
+                        bestNext = cand;
+                    }
+                }
+            }
+            cur = bestNext;
+        }
+        if (chain.size() >= 3) rawChains.push_back(std::move(chain));
+    }
+
+    // Stitch any fragmented open chains whose endpoints meet within 2% of scaleDiag
+    const double stitchDistSq = (scaleDiag * 0.025) * (scaleDiag * 0.025);
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        for (size_t i = 0; i < rawChains.size(); ++i) {
+            if (rawChains[i].empty()) continue;
+            int32_t firstU = seamEdges[rawChains[i].front()].u;
+            int32_t lastV = seamEdges[rawChains[i].back()].v;
+            if (firstU == lastV) continue; // already closed
+            for (size_t j = 0; j < rawChains.size(); ++j) {
+                if (i == j || rawChains[j].empty()) continue;
+                int32_t jFirstU = seamEdges[rawChains[j].front()].u;
+                Vec3 diff = verts[lastV] - verts[jFirstU];
+                if (dot(diff, diff) <= stitchDistSq) {
+                    rawChains[i].insert(rawChains[i].end(), rawChains[j].begin(), rawChains[j].end());
+                    rawChains[j].clear();
+                    merged = true;
+                    break;
+                }
+            }
+            if (merged) break;
+        }
+    }
+
+    // Convert each closed chain into a SeamLoop with convexity classification
+    for (const auto& chain : rawChains) {
+        if (chain.size() < 3) continue;
+        int32_t firstU = seamEdges[chain.front()].u;
+        int32_t lastV = seamEdges[chain.back()].v;
+        Vec3 closeDiff = verts[firstU] - verts[lastV];
+        if (firstU != lastV && dot(closeDiff, closeDiff) > stitchDistSq) continue;
+
+        SeamLoop sl;
+        sl.pts.reserve(chain.size());
+        AABB loopBox;
+        double convVotes = 0.0;
+
+        for (size_t k = 0; k < chain.size(); ++k) {
+            const SeamEdge& ePrev = seamEdges[chain[(k + chain.size() - 1) % chain.size()]];
+            const SeamEdge& eCur = seamEdges[chain[k]];
+            Vec3 p = verts[eCur.u];
+            Vec3 nA = normalizeSafe(ePrev.nA + eCur.nA, eCur.nA);
+            Vec3 nB = normalizeSafe(ePrev.nB + eCur.nB, eCur.nB);
+            Vec3 segVec = verts[eCur.v] - verts[eCur.u];
+            double segLen = len(segVec);
+            if (segLen > 1e-9) {
+                Vec3 T = segVec / segLen;
+                Vec3 dA = normalizeSafe(cross(nA, T));
+                double cSign = dot(dA, nB);
+                convVotes += cSign * segLen; // < 0 means convex ridge, > 0 means concave valley
+            }
+            sl.pts.push_back({p, nA, nB});
+            loopBox.expand(p);
+        }
+
+        if (sl.pts.size() >= 3) {
+            sl.isConvex = (convVotes <= 0.0);
+            sl.loopRadius = 0.5 * loopBox.diag();
+            if (sl.loopRadius > 1e-4) loops.push_back(std::move(sl));
+        }
+    }
+
+    return loops;
+}
+
+static Mesh buildFilletRingMesh(const SeamLoop& loop, double filletR, int32_t profileSegs) {
+    Mesh ring;
+    const size_t rawN = loop.pts.size();
+    if (rawN < 3 || filletR <= 1e-5) return ring;
+
+    // Local radius safety clamp against tiny loops
+    const double rSafe = std::min(filletR, loop.loopRadius * 0.42);
+    if (rSafe <= 1e-5) return ring;
+
+    // Compute cumulative arc length
+    std::vector<double> cumLen(rawN + 1, 0.0);
+    for (size_t i = 0; i < rawN; ++i) {
+        cumLen[i + 1] = cumLen[i] + len(loop.pts[(i + 1) % rawN].p - loop.pts[i].p);
+    }
+    const double perim = cumLen[rawN];
+    if (perim < 1e-4) return ring;
+
+    // Resample uniformly so cross-sections never bunch up or twist
+    const double targetStep = std::max(0.014, std::min(0.08, rSafe * 0.52));
+    int32_t M = (int32_t)std::round(perim / targetStep);
+    M = std::max<int32_t>(16, std::min<int32_t>(96, M));
+
+    std::vector<SeamPoint> smp(M);
+    size_t segCursor = 0;
+    for (int32_t i = 0; i < M; ++i) {
+        double s = (perim * (double)i) / (double)M;
+        while (segCursor + 1 < rawN && cumLen[segCursor + 1] < s) ++segCursor;
+        double d0 = cumLen[segCursor];
+        double d1 = cumLen[segCursor + 1];
+        double frac = (d1 > d0 + 1e-12) ? ((s - d0) / (d1 - d0)) : 0.0;
+        frac = std::max(0.0, std::min(1.0, frac));
+        const SeamPoint& a = loop.pts[segCursor];
+        const SeamPoint& b = loop.pts[(segCursor + 1) % rawN];
+        smp[i].p = a.p * (1.0 - frac) + b.p * frac;
+        smp[i].nA = normalizeSafe(a.nA * (1.0 - frac) + b.nA * frac, a.nA);
+        smp[i].nB = normalizeSafe(a.nB * (1.0 - frac) + b.nB * frac, a.nB);
+    }
+
+    // Light normal smoothing along the loop (eliminates faceted ripples while preserving sharp corners)
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<Vec3> nAs(M), nBs(M);
+        for (int32_t i = 0; i < M; ++i) {
+            int32_t ip = (i + M - 1) % M;
+            int32_t in = (i + 1) % M;
+            nAs[i] = normalizeSafe(smp[ip].nA * 0.25 + smp[i].nA * 0.5 + smp[in].nA * 0.25, smp[i].nA);
+            nBs[i] = normalizeSafe(smp[ip].nB * 0.25 + smp[i].nB * 0.5 + smp[in].nB * 0.25, smp[i].nB);
+        }
+        for (int32_t i = 0; i < M; ++i) {
+            smp[i].nA = nAs[i];
+            smp[i].nB = nBs[i];
+        }
+    }
+
+    const int32_t N = std::max<int32_t>(3, std::min<int32_t>(10, profileSegs));
+    const int32_t ringStride = N + 4; // arcPt[0..N] + capB + capMid + capA
+    std::vector<Vec3> grid((size_t)M * (size_t)ringStride);
+
+    for (int32_t i = 0; i < M; ++i) {
+        int32_t ip = (i + M - 1) % M;
+        int32_t in = (i + 1) % M;
+        Vec3 T = normalizeSafe(smp[in].p - smp[ip].p);
+
+        // Orthogonalize nA, nB against loop tangent T
+        Vec3 nA = normalizeSafe(smp[i].nA - T * dot(smp[i].nA, T), smp[i].nA);
+        Vec3 nB = normalizeSafe(smp[i].nB - T * dot(smp[i].nB, T), smp[i].nB);
+
+        // Clamp local radius by local curvature so inner side never self-intersects
+        Vec3 e0 = smp[i].p - smp[ip].p;
+        Vec3 e1 = smp[in].p - smp[i].p;
+        double l0 = len(e0), l1 = len(e1);
+        double rLoc = rSafe;
+        if (l0 > 1e-6 && l1 > 1e-6) {
+            double cTurn = std::max(-1.0, std::min(1.0, dot(e0 / l0, e1 / l1)));
+            double ang = std::acos(cTurn);
+            if (ang > 0.05) {
+                double curvR = 0.5 * (l0 + l1) / ang;
+                rLoc = std::min(rLoc, curvR * 0.55);
+            }
+        }
+
+        double cos2Phi = std::max(-0.92, std::min(0.96, dot(nA, nB)));
+        double phi = 0.5 * std::acos(cos2Phi);
+        double cosPhi = std::max(0.25, std::cos(phi));
+        double distO = std::min(rLoc / cosPhi, rLoc * 2.6);
+        Vec3 bisector = normalizeSafe(nA + nB, nA);
+
+        // Micro-shift creates clean ~11° transversal intersection with both walls (zero coplanar slivers!)
+        const double microShift = 0.025 * rLoc;
+        const double extDist = std::max(0.45 * rLoc, rLoc * std::tan(phi) * 0.55);
+
+        Vec3* row = &grid[(size_t)i * (size_t)ringStride];
+
+        if (loop.isConvex) {
+            // CONVEX RIDGE (Cut rim): rolling ball sits INSIDE solid, cutter wedge removes outer sharp corner
+            Vec3 O = smp[i].p - bisector * distO + bisector * microShift;
+            for (int32_t k = 0; k <= N; ++k) {
+                double s = (double)k / (double)N;
+                row[k] = O + slerpUnit(nA, nB, s) * rLoc;
+            }
+            row[N + 1] = row[N] + nB * extDist;
+            row[N + 2] = smp[i].p + bisector * (extDist * 1.45);
+            row[N + 3] = row[0] + nA * extDist;
+        } else {
+            // CONCAVE VALLEY (Union crease): rolling ball sits OUTSIDE solid, weld ring fills inner valley
+            Vec3 O = smp[i].p + bisector * distO - bisector * microShift;
+            for (int32_t k = 0; k <= N; ++k) {
+                double s = (double)k / (double)N;
+                row[k] = O - slerpUnit(nA, nB, s) * rLoc;
+            }
+            row[N + 1] = row[N] - nB * extDist;
+            row[N + 2] = smp[i].p - bisector * (extDist * 1.45);
+            row[N + 3] = row[0] - nA * extDist;
+        }
+    }
+
+    ring.tris.reserve((size_t)M * (size_t)ringStride * 2);
+    for (int32_t i = 0; i < M; ++i) {
+        int32_t in = (i + 1) % M;
+        const Vec3* r0 = &grid[(size_t)i * (size_t)ringStride];
+        const Vec3* r1 = &grid[(size_t)in * (size_t)ringStride];
+        for (int32_t k = 0; k < ringStride; ++k) {
+            int32_t kn = (k + 1) % ringStride;
+            pushTri(ring, r0[k], r1[k], r1[kn]);
+            pushTri(ring, r0[k], r1[kn], r0[kn]);
+        }
+    }
+
+    ensurePositiveSignedVolume(ring);
+    ring.isClosed = !ring.tris.empty();
+    return ring;
+}
+
+static Mesh applySeamFillets(const Mesh& exactMesh, const SolidAccel* exactAccel,
+                             const std::vector<SeamLoop>& loops,
+                             double filletR, int32_t profileSegs) {
+    if (exactMesh.tris.empty() || loops.empty() || filletR <= 1e-4) {
+        return exactMesh;
+    }
+
+    Mesh cur = exactMesh;
+    const SolidAccel* curAccel = exactAccel;
+
+    // Collect convex cutter wedges (can be subtracted in a single multi-cut pass if >1!)
+    std::vector<Mesh> convexWedges;
+    std::vector<Mesh> concaveWelds;
+    convexWedges.reserve(loops.size());
+    concaveWelds.reserve(loops.size());
+
+    for (const auto& lp : loops) {
+        Mesh ring = buildFilletRingMesh(lp, filletR, profileSegs);
+        if (ring.tris.empty()) continue;
+        if (lp.isConvex) convexWedges.push_back(std::move(ring));
+        else concaveWelds.push_back(std::move(ring));
+    }
+
+    if (!convexWedges.empty()) {
+        if (convexWedges.size() == 1) {
+            cur = runBoolean(cur, convexWedges[0], OP_SUBTRACT, curAccel, nullptr);
+        } else {
+            cur = runMultiCutSinglePass(cur, convexWedges, curAccel);
+        }
+        curAccel = nullptr;
+    }
+
+    for (const auto& weld : concaveWelds) {
+        if (cur.tris.empty()) break;
+        cur = runBoolean(cur, weld, OP_UNION, curAccel, nullptr);
+        curAccel = nullptr;
+    }
+
+    return cur;
+}
+
+// Persistent CutSession for instant Post-Cut Live Orange Slider
+struct CutSession {
+    bool alive = false;
+    Mesh exactMesh;
+    SolidAccel exactAccel;
+    bool accelValid = false;
+    std::vector<SeamLoop> loops;
+
+    const SolidAccel& getAccel() {
+        if (!accelValid) {
+            exactAccel.build(exactMesh.tris);
+            accelValid = true;
+        }
+        return exactAccel;
+    }
+};
+
+static std::vector<CutSession> gCutSessions;
+static std::vector<int32_t> gFreeSessions;
+
+static CutSession* sessionGet(int32_t id) {
+    if (id <= 0 || id > (int32_t)gCutSessions.size()) return nullptr;
+    CutSession& s = gCutSessions[id - 1];
+    return s.alive ? &s : nullptr;
+}
+
+static int32_t createCutSession(
+    const Mesh& A, const SolidAccel* accA,
+    const Mesh& B, const SolidAccel* accB,
+    OpCode op, bool mirrorX
+) {
+    CutSession cs;
+    cs.alive = true;
+
+    std::vector<uint8_t> triSrc;
+    cs.exactMesh = runBoolean(A, B, op, accA, accB, &triSrc);
+    cs.loops = extractSeamLoops(cs.exactMesh, triSrc);
+
+    if (mirrorX && !cs.exactMesh.tris.empty()) {
+        Mesh Bm = mirrorMeshX(B);
+        std::vector<uint8_t> triSrc2;
+        cs.exactMesh = runBoolean(cs.exactMesh, Bm, op, nullptr, nullptr, &triSrc2);
+        auto loops2 = extractSeamLoops(cs.exactMesh, triSrc2);
+        cs.loops.insert(cs.loops.end(),
+                        std::make_move_iterator(loops2.begin()),
+                        std::make_move_iterator(loops2.end()));
+    }
+
+    int32_t id = 0;
+    if (!gFreeSessions.empty()) {
+        id = gFreeSessions.back();
+        gFreeSessions.pop_back();
+        gCutSessions[id - 1] = std::move(cs);
+    } else {
+        gCutSessions.push_back(std::move(cs));
+        id = (int32_t)gCutSessions.size();
+    }
+    return id;
+}
+
 static Mesh runSmoothBoolean(
     const Mesh& A, const SolidAccel& accA,
     const Mesh& B, const SolidAccel& accB,
-    OpCode op, double smoothK, int32_t resolution, bool mirrorX
+    OpCode op, double smoothK, int32_t profileSegs, bool mirrorX
 ) {
-    Mesh out;
-    if (A.tris.empty() || B.tris.empty()) return out;
+    if (A.tris.empty() || B.tris.empty()) return Mesh{};
 
-    double k = std::max(0.005, smoothK);
-    int32_t res = std::max<int32_t>(24, std::min<int32_t>(resolution, 112));
-
-    // Compute world domain AABB
-    AABB dom = A.bounds;
-    if (op == OP_UNION) {
-        dom.expand(B.bounds);
-        if (mirrorX) {
-            dom.expand(Vec3{-B.bounds.mx.x, B.bounds.mn.y, B.bounds.mn.z});
-            dom.expand(Vec3{-B.bounds.mn.x, B.bounds.mx.y, B.bounds.mx.z});
-        }
+    std::vector<uint8_t> triSrc;
+    Mesh exactRes = runBoolean(A, B, op, &accA, &accB, &triSrc);
+    std::vector<SeamLoop> loops;
+    if (smoothK > 1e-4) {
+        loops = extractSeamLoops(exactRes, triSrc);
     }
-    Vec3 ext = dom.mx - dom.mn;
-    double maxDim = std::max({ext.x, ext.y, ext.z, 0.1});
-    double h = (maxDim + k * 2.4) / (double)(res - 4);
-    dom.pad(k * 1.2 + h * 2.5);
 
-    int32_t nx = std::max<int32_t>(8, std::min<int32_t>(res + 4, (int32_t)std::ceil((dom.mx.x - dom.mn.x) / h) + 2));
-    int32_t ny = std::max<int32_t>(8, std::min<int32_t>(res + 4, (int32_t)std::ceil((dom.mx.y - dom.mn.y) / h) + 2));
-    int32_t nz = std::max<int32_t>(8, std::min<int32_t>(res + 4, (int32_t)std::ceil((dom.mx.z - dom.mn.z) / h) + 2));
-
-    auto evalSDF = [&](const Vec3& p) -> double {
-        double dA = signedDistMesh(p, A, accA);
-        double dB = signedDistMesh(p, B, accB);
-        if (mirrorX) {
-            Vec3 pm{-p.x, p.y, p.z};
-            double dBm = signedDistMesh(pm, B, accB);
-            if (dBm < dB) dB = dBm;
-        }
-        if (op == OP_UNION) return sdfSmoothMin(dA, dB, k);
-        if (op == OP_INTERSECT) return -sdfSmoothMin(-dA, -dB, k);
-        return -sdfSmoothMin(-dA, dB, k); // OP_SUBTRACT (Smooth Cut)
-    };
-
-    const size_t totalPts = (size_t)nx * (size_t)ny * (size_t)nz;
-    std::vector<float> field(totalPts, 1e6f);
-    auto gIdx = [&](int32_t x, int32_t y, int32_t z) -> size_t {
-        return ((size_t)z * (size_t)ny + (size_t)y) * (size_t)nx + (size_t)x;
-    };
-
-    // Macro-block (4x4x4) narrow-band culling: skips ~85% of empty space!
-    const int32_t BSIZE = 4;
-    const double blockHalfDiag = (double)BSIZE * 0.5 * h * 1.7320508 + h * 1.5;
-
-    for (int32_t bz = 0; bz < nz; bz += BSIZE) {
-        int32_t zEnd = std::min(nz, bz + BSIZE);
-        for (int32_t by = 0; by < ny; by += BSIZE) {
-            int32_t yEnd = std::min(ny, by + BSIZE);
-            for (int32_t bx = 0; bx < nx; bx += BSIZE) {
-                int32_t xEnd = std::min(nx, bx + BSIZE);
-                Vec3 center{
-                    dom.mn.x + (bx + xEnd - 1) * 0.5 * h,
-                    dom.mn.y + (by + yEnd - 1) * 0.5 * h,
-                    dom.mn.z + (bz + zEnd - 1) * 0.5 * h
-                };
-                double dCenter = evalSDF(center);
-                if (std::fabs(dCenter) > blockHalfDiag) {
-                    float fillVal = (dCenter < 0.0) ? -10.0f : 10.0f;
-                    for (int32_t z = bz; z < zEnd; ++z)
-                        for (int32_t y = by; y < yEnd; ++y)
-                            for (int32_t x = bx; x < xEnd; ++x)
-                                field[gIdx(x, y, z)] = fillVal;
-                    continue;
-                }
-                for (int32_t z = bz; z < zEnd; ++z) {
-                    double pz = dom.mn.z + z * h;
-                    for (int32_t y = by; y < yEnd; ++y) {
-                        double py = dom.mn.y + y * h;
-                        for (int32_t x = bx; x < xEnd; ++x) {
-                            double px = dom.mn.x + x * h;
-                            field[gIdx(x, y, z)] = (float)evalSDF({px, py, pz});
-                        }
-                    }
-                }
-            }
+    if (mirrorX && !exactRes.tris.empty()) {
+        Mesh Bm = mirrorMeshX(B);
+        std::vector<uint8_t> triSrc2;
+        exactRes = runBoolean(exactRes, Bm, op, nullptr, nullptr, &triSrc2);
+        if (smoothK > 1e-4) {
+            auto loops2 = extractSeamLoops(exactRes, triSrc2);
+            loops.insert(loops.end(),
+                         std::make_move_iterator(loops2.begin()),
+                         std::make_move_iterator(loops2.end()));
         }
     }
 
-    // Surface Nets: 1 vertex per sign-changing cell
-    const int32_t cxN = nx - 1, cyN = ny - 1, czN = nz - 1;
-    std::vector<int32_t> cellVert((size_t)cxN * (size_t)cyN * (size_t)czN, -1);
-    auto cIdx = [&](int32_t x, int32_t y, int32_t z) -> size_t {
-        return ((size_t)z * (size_t)cyN + (size_t)y) * (size_t)cxN + (size_t)x;
-    };
+    if (smoothK <= 1e-4 || loops.empty()) return exactRes;
 
-    std::vector<Vec3> verts;
-    verts.reserve((size_t)nx * (size_t)ny * 4);
-
-    static constexpr int kEdgeVerts[12][2] = {
-        {0,1},{2,3},{4,5},{6,7},
-        {0,2},{1,3},{4,6},{5,7},
-        {0,4},{1,5},{2,6},{3,7}
-    };
-    static constexpr int kCornerOff[8][3] = {
-        {0,0,0},{1,0,0},{0,1,0},{1,1,0},
-        {0,0,1},{1,0,1},{0,1,1},{1,1,1}
-    };
-
-    for (int32_t z = 0; z < czN; ++z) {
-        for (int32_t y = 0; y < cyN; ++y) {
-            for (int32_t x = 0; x < cxN; ++x) {
-                float vals[8];
-                int negMask = 0;
-                for (int c = 0; c < 8; ++c) {
-                    vals[c] = field[gIdx(x + kCornerOff[c][0], y + kCornerOff[c][1], z + kCornerOff[c][2])];
-                    if (vals[c] < 0.0f) negMask |= (1 << c);
-                }
-                if (negMask == 0 || negMask == 255) continue;
-
-                Vec3 sum{0.0, 0.0, 0.0};
-                int crossings = 0;
-                for (int e = 0; e < 12; ++e) {
-                    int c0 = kEdgeVerts[e][0], c1 = kEdgeVerts[e][1];
-                    float v0 = vals[c0], v1 = vals[c1];
-                    if ((v0 < 0.0f) == (v1 < 0.0f)) continue;
-                    double t = (double)(-v0) / (double)(v1 - v0);
-                    t = std::max(0.0, std::min(1.0, t));
-                    double px = dom.mn.x + (x + kCornerOff[c0][0] + t * (kCornerOff[c1][0] - kCornerOff[c0][0])) * h;
-                    double py = dom.mn.y + (y + kCornerOff[c0][1] + t * (kCornerOff[c1][1] - kCornerOff[c0][1])) * h;
-                    double pz = dom.mn.z + (z + kCornerOff[c0][2] + t * (kCornerOff[c1][2] - kCornerOff[c0][2])) * h;
-                    sum = sum + Vec3{px, py, pz};
-                    ++crossings;
-                }
-                if (crossings > 0) {
-                    cellVert[cIdx(x, y, z)] = (int32_t)verts.size();
-                    verts.push_back(sum / (double)crossings);
-                }
-            }
-        }
-    }
-
-    if (verts.empty()) return out;
-
-    // Emit Surface Nets Quads (2 tris per sign-changing interior grid edge)
-    std::vector<int32_t> quadIndices;
-    quadIndices.reserve(verts.size() * 6);
-    auto emitQuad = [&](int32_t v0, int32_t v1, int32_t v2, int32_t v3, bool flip) {
-        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return;
-        if (!flip) {
-            quadIndices.push_back(v0); quadIndices.push_back(v1); quadIndices.push_back(v2);
-            quadIndices.push_back(v0); quadIndices.push_back(v2); quadIndices.push_back(v3);
-        } else {
-            quadIndices.push_back(v0); quadIndices.push_back(v2); quadIndices.push_back(v1);
-            quadIndices.push_back(v0); quadIndices.push_back(v3); quadIndices.push_back(v2);
-        }
-    };
-
-    for (int32_t z = 1; z < czN; ++z) {
-        for (int32_t y = 1; y < cyN; ++y) {
-            for (int32_t x = 1; x < cxN; ++x) {
-                float f0 = field[gIdx(x, y, z)];
-                // X-edge (x -> x+1)
-                if (x < nx - 1) {
-                    float fx = field[gIdx(x + 1, y, z)];
-                    if ((f0 < 0.0f) != (fx < 0.0f)) {
-                        emitQuad(cellVert[cIdx(x, y - 1, z - 1)],
-                                 cellVert[cIdx(x, y,     z - 1)],
-                                 cellVert[cIdx(x, y,     z    )],
-                                 cellVert[cIdx(x, y - 1, z    )], fx < 0.0f);
-                    }
-                }
-                // Y-edge (y -> y+1)
-                if (y < ny - 1) {
-                    float fy = field[gIdx(x, y + 1, z)];
-                    if ((f0 < 0.0f) != (fy < 0.0f)) {
-                        emitQuad(cellVert[cIdx(x - 1, y, z - 1)],
-                                 cellVert[cIdx(x - 1, y, z    )],
-                                 cellVert[cIdx(x,     y, z    )],
-                                 cellVert[cIdx(x,     y, z - 1)], fy < 0.0f);
-                    }
-                }
-                // Z-edge (z -> z+1)
-                if (z < nz - 1) {
-                    float fz = field[gIdx(x, y, z + 1)];
-                    if ((f0 < 0.0f) != (fz < 0.0f)) {
-                        emitQuad(cellVert[cIdx(x - 1, y - 1, z)],
-                                 cellVert[cIdx(x,     y - 1, z)],
-                                 cellVert[cIdx(x,     y,     z)],
-                                 cellVert[cIdx(x - 1, y,     z)], fz < 0.0f);
-                    }
-                }
-            }
-        }
-    }
-
-    // 2-Pass Taubin Volume-Preserving Smoothing (removes any voxel stair-stepping)
-    const size_t nv = verts.size();
-    std::vector<Vec3> acc(nv, {0.0, 0.0, 0.0});
-    std::vector<int32_t> deg(nv, 0);
-    auto taubinPass = [&](double lambda) {
-        std::fill(acc.begin(), acc.end(), Vec3{0.0, 0.0, 0.0});
-        std::fill(deg.begin(), deg.end(), 0);
-        for (size_t i = 0; i < quadIndices.size(); i += 3) {
-            int32_t a = quadIndices[i], b = quadIndices[i + 1], c = quadIndices[i + 2];
-            acc[a] = acc[a] + verts[b] + verts[c]; deg[a] += 2;
-            acc[b] = acc[b] + verts[c] + verts[a]; deg[b] += 2;
-            acc[c] = acc[c] + verts[a] + verts[b]; deg[c] += 2;
-        }
-        for (size_t i = 0; i < nv; ++i) {
-            if (deg[i] > 0) {
-                Vec3 avg = acc[i] / (double)deg[i];
-                verts[i] = verts[i] + (avg - verts[i]) * lambda;
-            }
-        }
-    };
-    taubinPass(0.42);
-    taubinPass(-0.44);
-    taubinPass(0.32);
-    taubinPass(-0.34);
-
-    out.tris.reserve(quadIndices.size() / 3);
-    for (size_t i = 0; i < quadIndices.size(); i += 3) {
-        pushTri(out, verts[quadIndices[i]], verts[quadIndices[i + 1]], verts[quadIndices[i + 2]]);
-    }
-    ensurePositiveSignedVolume(out);
-    out.isClosed = !out.tris.empty();
-    return out;
+    // Interpret profileSegs cleanly (if legacy caller passes 84, map to 6 smooth arc segments)
+    int32_t segs = (profileSegs >= 3 && profileSegs <= 12) ? profileSegs : 6;
+    return applySeamFillets(exactRes, nullptr, loops, smoothK, segs);
 }
 
 } // namespace qorcut
@@ -3617,7 +3917,7 @@ QORCUT_API int32_t qorcut_handle_boolean(int32_t idA, int32_t idB, int32_t opCod
 
 QORCUT_API int32_t qorcut_smooth_boolean(
     int32_t idA, int32_t idB, int32_t opCode,
-    float smoothK, int32_t resolution, int32_t mirrorX
+    float smoothK, int32_t profileSegs, int32_t mirrorX
 ) {
     if (smoothK <= 1e-4f && mirrorX == 0) {
         return qorcut_handle_boolean(idA, idB, opCode);
@@ -3631,8 +3931,56 @@ QORCUT_API int32_t qorcut_smooth_boolean(
     const auto& accA = sA->getAccel();
     const auto& accB = sB->getAccel();
     return qorcut::poolStore(qorcut::runSmoothBoolean(
-        sA->mesh, accA, sB->mesh, accB, op, (double)smoothK, resolution, mirrorX != 0
+        sA->mesh, accA, sB->mesh, accB, op, (double)smoothK, profileSegs, mirrorX != 0
     ));
+}
+
+// --- Persistent CutSession API for Live Post-Cut Orange Slider ---
+QORCUT_API int32_t qorcut_cut_session_begin(
+    int32_t idA, int32_t idB, int32_t opCode, int32_t mirrorX
+) {
+    auto* sA = qorcut::poolGet(idA);
+    auto* sB = qorcut::poolGet(idB);
+    if (!sA || !sB) return 0;
+    qorcut::OpCode op = (opCode == 1) ? qorcut::OP_UNION
+                      : (opCode == 2) ? qorcut::OP_INTERSECT
+                                      : qorcut::OP_SUBTRACT;
+    const auto& accA = sA->getAccel();
+    const auto& accB = sB->getAccel();
+    return qorcut::createCutSession(sA->mesh, &accA, sB->mesh, &accB, op, mirrorX != 0);
+}
+
+QORCUT_API int32_t qorcut_cut_session_apply(
+    int32_t sessionId, float filletR, int32_t profileSegs
+) {
+    auto* cs = qorcut::sessionGet(sessionId);
+    if (!cs) return 0;
+    if (filletR <= 1e-4f || cs->loops.empty()) {
+        qorcut::Mesh copy = cs->exactMesh;
+        return qorcut::poolStore(std::move(copy));
+    }
+    int32_t segs = (profileSegs >= 3 && profileSegs <= 12) ? profileSegs : 6;
+    const auto& acc = cs->getAccel();
+    return qorcut::poolStore(qorcut::applySeamFillets(cs->exactMesh, &acc, cs->loops, (double)filletR, segs));
+}
+
+QORCUT_API int32_t qorcut_cut_session_seam_count(int32_t sessionId) {
+    auto* cs = qorcut::sessionGet(sessionId);
+    return cs ? (int32_t)cs->loops.size() : 0;
+}
+
+QORCUT_API void qorcut_cut_session_free(int32_t sessionId) {
+    auto* cs = qorcut::sessionGet(sessionId);
+    if (!cs) return;
+    cs->alive = false;
+    cs->exactMesh.tris.clear();
+    cs->exactMesh.tris.shrink_to_fit();
+    cs->exactAccel.bvh.nodes.clear();
+    cs->exactAccel.bvh.indices.clear();
+    cs->loops.clear();
+    cs->loops.shrink_to_fit();
+    cs->accelValid = false;
+    qorcut::gFreeSessions.push_back(sessionId);
 }
 
 QORCUT_API int32_t qorcut_handle_cut_batch(int32_t idTarget, const int32_t* cutterIds, int32_t numCutters) {
@@ -3694,6 +4042,8 @@ QORCUT_API void qorcut_mesh_free(int32_t handle) {
 QORCUT_API void qorcut_mesh_clear() {
     qorcut::gPool.clear();
     qorcut::gFreeSlots.clear();
+    qorcut::gCutSessions.clear();
+    qorcut::gFreeSessions.clear();
 }
 
 // --- Legacy Direct-Pointer API (100% backward compatible) ---
