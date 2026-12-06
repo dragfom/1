@@ -41,7 +41,7 @@
 
 namespace qorcut {
 
-static constexpr int32_t kVersion = 40300; // v4.3.0 (Face-Weighted Normals + Wall-Clamp Fillet + Coplanar Guard)
+static constexpr int32_t kVersion = 40400; // v4.4.0 (Pure Ultra-Fast Sharp CSG Core)
 static constexpr double kPi = 3.14159265358979323846;
 
 struct Vec2 {
@@ -4213,6 +4213,23 @@ QORCUT_API int32_t qorcut_handle_boolean(int32_t idA, int32_t idB, int32_t opCod
     const auto& accA = sA->getAccel();
     const auto& accB = sB->getAccel();
     return qorcut::poolStore(qorcut::runBoolean(sA->mesh, sB->mesh, op, &accA, &accB));
+}
+
+QORCUT_API int32_t qorcut_handle_boolean_mirror(int32_t idA, int32_t idB, int32_t opCode, int32_t mirrorX) {
+    auto* sA = qorcut::poolGet(idA);
+    auto* sB = qorcut::poolGet(idB);
+    if (!sA || !sB) return 0;
+    qorcut::OpCode op = (opCode == 1) ? qorcut::OP_UNION
+                      : (opCode == 2) ? qorcut::OP_INTERSECT
+                                      : qorcut::OP_SUBTRACT;
+    const auto& accA = sA->getAccel();
+    const auto& accB = sB->getAccel();
+    qorcut::Mesh res = qorcut::runBoolean(sA->mesh, sB->mesh, op, &accA, &accB);
+    if (mirrorX != 0 && !res.tris.empty()) {
+        qorcut::Mesh Bm = qorcut::mirrorMeshX(sB->mesh);
+        res = qorcut::runBoolean(res, Bm, op, nullptr, nullptr);
+    }
+    return qorcut::poolStore(std::move(res));
 }
 
 QORCUT_API int32_t qorcut_smooth_boolean(
