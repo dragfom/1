@@ -41,7 +41,7 @@
 
 namespace qorcut {
 
-static constexpr int32_t kVersion = 40200; // v4.2.0 (Local Seam Fillet + C++ Crease Normals + Native Capsule)
+static constexpr int32_t kVersion = 40300; // v4.3.0 (Face-Weighted Normals + Wall-Clamp Fillet + Coplanar Guard)
 static constexpr double kPi = 3.14159265358979323846;
 
 struct Vec2 {
@@ -1720,7 +1720,8 @@ static Mesh runOpenSheetVsOpenSheet(const Mesh& A, const Mesh& B, OpCode op, dou
 static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
                        const SolidAccel* cachedAccelA = nullptr,
                        const SolidAccel* cachedAccelB = nullptr,
-                       std::vector<uint8_t>* outTriSrc = nullptr) {
+                       std::vector<uint8_t>* outTriSrc = nullptr,
+                       bool allowJitter = true) {
     Mesh out;
     if (A.tris.empty()) return (op == OP_UNION) ? B : out;
     if (B.tris.empty()) return (op == OP_INTERSECT) ? out : A;
@@ -1821,6 +1822,32 @@ static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
         for (const auto& t : out.tris) out.bounds.expand(t.box);
         out.isClosed = false;
         return out;
+    }
+
+    // Coplanar Tangency Guard: if any outer AABB face of B grazes A within 2e-5 (e.g. Cylinder r=0.8 in Box 1.6),
+    // apply an invisible 1.5e-4 micro-shift to B so grazing curved walls never tear coplanar flat walls.
+    if (allowJitter && A.isClosed && B.isClosed) {
+        const double ct = std::max(2e-5, scaleDiag * 1e-5);
+        bool grazing =
+            std::fabs(A.bounds.mn.x - B.bounds.mn.x) < ct || std::fabs(A.bounds.mx.x - B.bounds.mx.x) < ct ||
+            std::fabs(A.bounds.mn.y - B.bounds.mn.y) < ct || std::fabs(A.bounds.mx.y - B.bounds.mx.y) < ct ||
+            std::fabs(A.bounds.mn.z - B.bounds.mn.z) < ct || std::fabs(A.bounds.mx.z - B.bounds.mx.z) < ct;
+        if (grazing) {
+            const double j = std::max(1.5e-4, scaleDiag * 8e-5);
+            Mesh Bjit;
+            Bjit.isClosed = B.isClosed;
+            Bjit.tris.reserve(B.tris.size());
+            Vec3 shift{j * 1.13, j * 0.71, -j * 0.97};
+            for (const auto& t : B.tris) {
+                Tri nt;
+                nt.init(t.v[0] + shift, t.v[1] + shift, t.v[2] + shift);
+                if (!nt.degenerate) {
+                    Bjit.bounds.expand(nt.box);
+                    Bjit.tris.push_back(nt);
+                }
+            }
+            return runBoolean(A, Bjit, op, cachedAccelA, nullptr, outTriSrc, false);
+        }
     }
 
     // Case C: Closed Solid (A) x Closed Solid (B)
@@ -2824,8 +2851,10 @@ struct MeshSlot {
             return nullptr;
         }
 
-        // Compute per-face unit normals
+        // Compute per-face unit normals AND face-area^2 weights (CAD Face-Weighted Normals!)
+        // Large flat faces keep 100% flat perpendicular normals; smooth curvature stays strictly inside fillet strips!
         std::vector<float> fn(tc * 3);
+        std::vector<float> fw(tc);
         struct VRef {
             uint64_t key;
             uint32_t triIdx;
@@ -2848,12 +2877,15 @@ struct MeshSlot {
             float nx = 0.0f, ny = 1.0f, nz = 0.0f;
             if (l > 1e-12) { nx = (float)(n.x / l); ny = (float)(n.y / l); nz = (float)(n.z / l); }
             fn[t * 3 + 0] = nx; fn[t * 3 + 1] = ny; fn[t * 3 + 2] = nz;
+            // Area^2 weight with tiny floor so degenerate slivers never hijack normals
+            double area = 0.5 * l;
+            fw[t] = (float)std::max(1e-12, area * area);
             for (uint32_t c = 0; c < 3; ++c) {
                 refs[t * 3 + c] = {hashPos(tr.v[c]), (uint32_t)t, c};
             }
         }
 
-        // Flat radix/intro sort by spatial key — ZERO per-vertex heap allocations!
+        // Flat sort by spatial key — ZERO per-vertex heap allocations!
         std::sort(refs.begin(), refs.end(), [](const VRef& a, const VRef& b) {
             return a.key < b.key;
         });
@@ -2867,19 +2899,22 @@ struct MeshSlot {
             for (size_t a = i; a < j; ++a) {
                 const uint32_t ta = refs[a].triIdx;
                 const float fnx = fn[ta * 3 + 0], fny = fn[ta * 3 + 1], fnz = fn[ta * 3 + 2];
-                float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                double sx = 0.0, sy = 0.0, sz = 0.0;
                 for (size_t b = i; b < j; ++b) {
                     const uint32_t tb = refs[b].triIdx;
                     const float onx = fn[tb * 3 + 0], ony = fn[tb * 3 + 1], onz = fn[tb * 3 + 2];
                     if (fnx * onx + fny * ony + fnz * onz >= cosThresh) {
-                        sx += onx; sy += ony; sz += onz;
+                        double w = (double)fw[tb];
+                        sx += (double)onx * w;
+                        sy += (double)ony * w;
+                        sz += (double)onz * w;
                     }
                 }
-                float l = std::sqrt(sx * sx + sy * sy + sz * sz);
-                if (l > 1e-8f) { sx /= l; sy /= l; sz /= l; }
-                else { sx = fnx; sy = fny; sz = fnz; }
+                double l = std::sqrt(sx * sx + sy * sy + sz * sz);
+                float rx = fnx, ry = fny, rz = fnz;
+                if (l > 1e-15) { rx = (float)(sx / l); ry = (float)(sy / l); rz = (float)(sz / l); }
                 float* dst = normalCache.data() + ((size_t)ta * 9 + (size_t)refs[a].corner * 3);
-                dst[0] = sx; dst[1] = sy; dst[2] = sz;
+                dst[0] = rx; dst[1] = ry; dst[2] = rz;
             }
             i = j;
         }
@@ -3469,11 +3504,103 @@ struct SeamLoop {
     std::vector<SeamPoint> pts;
     bool isConvex = true; // true = ridge (Cut rim -> SUBTRACT wedge), false = valley (Union -> UNION weld)
     double loopRadius = 0.0;
+    double maxWallRadius = 1e9; // Auto-clamped by BVH raycast so fillet NEVER bursts through outer walls!
 };
+
+static double raycastMeshBVH(const Vec3& orig, const Vec3& dir, const Mesh& mesh, const SolidAccel& accel, double maxT) {
+    if (accel.bvh.nodes.empty()) return maxT;
+    double bestT = maxT;
+    Vec3 invD{
+        std::fabs(dir.x) > 1e-12 ? 1.0 / dir.x : 1e30,
+        std::fabs(dir.y) > 1e-12 ? 1.0 / dir.y : 1e30,
+        std::fabs(dir.z) > 1e-12 ? 1.0 / dir.z : 1e30
+    };
+    auto hitBox = [&](const LBVHNode& n) -> bool {
+        double tx0 = ((double)n.mnX - orig.x) * invD.x, tx1 = ((double)n.mxX - orig.x) * invD.x;
+        if (tx0 > tx1) std::swap(tx0, tx1);
+        double ty0 = ((double)n.mnY - orig.y) * invD.y, ty1 = ((double)n.mxY - orig.y) * invD.y;
+        if (ty0 > ty1) std::swap(ty0, ty1);
+        double tz0 = ((double)n.mnZ - orig.z) * invD.z, tz1 = ((double)n.mxZ - orig.z) * invD.z;
+        if (tz0 > tz1) std::swap(tz0, tz1);
+        double tmn = std::max({tx0, ty0, tz0, 0.0});
+        double tmx = std::min({tx1, ty1, tz1, bestT});
+        return tmx >= tmn;
+    };
+
+    int32_t stack[128];
+    int sp = 0;
+    if (hitBox(accel.bvh.nodes[0])) stack[sp++] = 0;
+
+    while (sp > 0) {
+        const LBVHNode& n = accel.bvh.nodes[stack[--sp]];
+        if (!hitBox(n)) continue;
+        if (n.rightOrCount < 0) {
+            int32_t cnt = -n.rightOrCount;
+            for (int32_t i = 0; i < cnt; ++i) {
+                const Tri& tr = mesh.tris[accel.bvh.indices[n.leftOrStart + i]];
+                Vec3 e1 = tr.v[1] - tr.v[0];
+                Vec3 e2 = tr.v[2] - tr.v[0];
+                Vec3 pvec = cross(dir, e2);
+                double det = dot(e1, pvec);
+                if (std::fabs(det) < 1e-12) continue;
+                double invDet = 1.0 / det;
+                Vec3 tvec = orig - tr.v[0];
+                double u = dot(tvec, pvec) * invDet;
+                if (u < -1e-6 || u > 1.0 + 1e-6) continue;
+                Vec3 qvec = cross(tvec, e1);
+                double v = dot(dir, qvec) * invDet;
+                if (v < -1e-6 || u + v > 1.0 + 1e-6) continue;
+                double t = dot(e2, qvec) * invDet;
+                if (t > 1e-5 && t < bestT) bestT = t;
+            }
+        } else {
+            if (sp < 126) {
+                stack[sp++] = n.leftOrStart;
+                stack[sp++] = n.rightOrCount;
+            }
+        }
+    }
+    return bestT;
+}
+
+static inline Vec3 normalizeSafe(const Vec3& v, const Vec3& fallback = {0.0, 1.0, 0.0});
+static void computeLoopWallClamps(std::vector<SeamLoop>& loops, const Mesh& exactMesh, const SolidAccel& accel) {
+    const double diag = std::max(0.05, exactMesh.bounds.diag());
+    const double probeOff = std::min(0.012, diag * 0.004);
+    for (auto& lp : loops) {
+        size_t n = lp.pts.size();
+        if (n < 3) continue;
+        double minWall = diag;
+        size_t stride = std::max<size_t>(1, n / 24);
+        for (size_t i = 0; i < n; i += stride) {
+            const SeamPoint& sp = lp.pts[i];
+            Vec3 pPrev = lp.pts[(i + n - 1) % n].p;
+            Vec3 pNext = lp.pts[(i + 1) % n].p;
+            Vec3 T = normalizeSafe(pNext - pPrev);
+            Vec3 nA = normalizeSafe(sp.nA - T * dot(sp.nA, T), sp.nA);
+            Vec3 nB = normalizeSafe(sp.nB - T * dot(sp.nB, T), sp.nB);
+            Vec3 dA = normalizeSafe(cross(nA, T));
+            Vec3 dB = normalizeSafe(cross(T, nB));
+
+            if (lp.isConvex) {
+                // Cast ray just inside the solid along dA and dB to measure exact remaining wall width!
+                Vec3 origA = sp.p - nA * probeOff + dA * probeOff;
+                double hA = raycastMeshBVH(origA, dA, exactMesh, accel, minWall);
+                if (hA < minWall) minWall = hA + probeOff;
+
+                Vec3 origB = sp.p - nB * probeOff + dB * probeOff;
+                double hB = raycastMeshBVH(origB, dB, exactMesh, accel, minWall);
+                if (hB < minWall) minWall = hB + probeOff;
+            }
+        }
+        // Keep safe 20% flat margin so fillet NEVER chews through outer corners or thin walls!
+        lp.maxWallRadius = std::max(0.004, minWall * 0.80);
+    }
+}
 
 static inline double len(const Vec3& v) { return std::sqrt(dot(v, v)); }
 
-static inline Vec3 normalizeSafe(const Vec3& v, const Vec3& fallback = {0.0, 1.0, 0.0}) {
+static inline Vec3 normalizeSafe(const Vec3& v, const Vec3& fallback) {
     double l = len(v);
     if (l < 1e-12) return fallback;
     return v / l;
@@ -3710,8 +3837,8 @@ static Mesh buildFilletRingMesh(const SeamLoop& loop, double filletR, int32_t pr
     const size_t rawN = loop.pts.size();
     if (rawN < 3 || filletR <= 1e-5) return ring;
 
-    // Local radius safety clamp against tiny loops
-    const double rSafe = std::min(filletR, loop.loopRadius * 0.42);
+    // Local radius safety clamp against BOTH tiny loops AND outer wall thickness (zero burst-through!)
+    const double rSafe = std::min({filletR, loop.loopRadius * 0.42, loop.maxWallRadius});
     if (rSafe <= 1e-5) return ring;
 
     // Compute cumulative arc length
@@ -3722,26 +3849,51 @@ static Mesh buildFilletRingMesh(const SeamLoop& loop, double filletR, int32_t pr
     const double perim = cumLen[rawN];
     if (perim < 1e-4) return ring;
 
-    // Resample uniformly so cross-sections never bunch up or twist
-    const double targetStep = std::max(0.014, std::min(0.08, rSafe * 0.52));
-    int32_t M = (int32_t)std::round(perim / targetStep);
-    M = std::max<int32_t>(16, std::min<int32_t>(96, M));
-
-    std::vector<SeamPoint> smp(M);
-    size_t segCursor = 0;
-    for (int32_t i = 0; i < M; ++i) {
-        double s = (perim * (double)i) / (double)M;
-        while (segCursor + 1 < rawN && cumLen[segCursor + 1] < s) ++segCursor;
-        double d0 = cumLen[segCursor];
-        double d1 = cumLen[segCursor + 1];
-        double frac = (d1 > d0 + 1e-12) ? ((s - d0) / (d1 - d0)) : 0.0;
-        frac = std::max(0.0, std::min(1.0, frac));
-        const SeamPoint& a = loop.pts[segCursor];
-        const SeamPoint& b = loop.pts[(segCursor + 1) % rawN];
-        smp[i].p = a.p * (1.0 - frac) + b.p * frac;
-        smp[i].nA = normalizeSafe(a.nA * (1.0 - frac) + b.nA * frac, a.nA);
-        smp[i].nB = normalizeSafe(a.nB * (1.0 - frac) + b.nB * frac, a.nB);
+    // Seam-Aligned vertices when rawN is clean (eliminates diagonal sliver stripes on circular holes!)
+    std::vector<SeamPoint> smp;
+    const double minEdge = perim / 160.0;
+    const double maxEdge = std::max(0.04, perim / 24.0);
+    if (rawN >= 12 && rawN <= 96) {
+        smp.reserve(rawN + 16);
+        for (size_t i = 0; i < rawN; ++i) {
+            const SeamPoint& a = loop.pts[i];
+            const SeamPoint& b = loop.pts[(i + 1) % rawN];
+            double el = len(b.p - a.p);
+            if (!smp.empty() && len(a.p - smp.back().p) < minEdge) continue;
+            smp.push_back(a);
+            if (el > maxEdge) {
+                int subs = std::min(8, (int)std::ceil(el / maxEdge));
+                for (int k = 1; k < subs; ++k) {
+                    double f = (double)k / (double)subs;
+                    smp.push_back({
+                        a.p * (1.0 - f) + b.p * f,
+                        normalizeSafe(a.nA * (1.0 - f) + b.nA * f, a.nA),
+                        normalizeSafe(a.nB * (1.0 - f) + b.nB * f, a.nB)
+                    });
+                }
+            }
+        }
     }
+    if (smp.size() < 12) {
+        const double targetStep = std::max(0.014, std::min(0.07, rSafe * 0.45));
+        int32_t M0 = std::max<int32_t>(24, std::min<int32_t>(96, (int32_t)std::round(perim / targetStep)));
+        smp.resize(M0);
+        size_t segCursor = 0;
+        for (int32_t i = 0; i < M0; ++i) {
+            double s = (perim * (double)i) / (double)M0;
+            while (segCursor + 1 < rawN && cumLen[segCursor + 1] < s) ++segCursor;
+            double d0 = cumLen[segCursor];
+            double d1 = cumLen[segCursor + 1];
+            double frac = (d1 > d0 + 1e-12) ? ((s - d0) / (d1 - d0)) : 0.0;
+            frac = std::max(0.0, std::min(1.0, frac));
+            const SeamPoint& a = loop.pts[segCursor];
+            const SeamPoint& b = loop.pts[(segCursor + 1) % rawN];
+            smp[i].p = a.p * (1.0 - frac) + b.p * frac;
+            smp[i].nA = normalizeSafe(a.nA * (1.0 - frac) + b.nA * frac, a.nA);
+            smp[i].nB = normalizeSafe(a.nB * (1.0 - frac) + b.nB * frac, a.nB);
+        }
+    }
+    const int32_t M = (int32_t)smp.size();
 
     // Light normal smoothing along the loop (eliminates faceted ripples while preserving sharp corners)
     for (int pass = 0; pass < 2; ++pass) {
@@ -3758,7 +3910,7 @@ static Mesh buildFilletRingMesh(const SeamLoop& loop, double filletR, int32_t pr
         }
     }
 
-    const int32_t N = std::max<int32_t>(3, std::min<int32_t>(10, profileSegs));
+    const int32_t N = std::max<int32_t>(4, std::min<int32_t>(16, profileSegs));
     const int32_t ringStride = N + 4; // arcPt[0..N] + capB + capMid + capA
     std::vector<Vec3> grid((size_t)M * (size_t)ringStride);
 
@@ -3792,7 +3944,7 @@ static Mesh buildFilletRingMesh(const SeamLoop& loop, double filletR, int32_t pr
         Vec3 bisector = normalizeSafe(nA + nB, nA);
 
         // Micro-shift creates clean ~11° transversal intersection with both walls (zero coplanar slivers!)
-        const double microShift = 0.025 * rLoc;
+        const double microShift = 0.005 * rLoc;
         const double extDist = std::max(0.45 * rLoc, rLoc * std::tan(phi) * 0.55);
 
         Vec3* row = &grid[(size_t)i * (size_t)ringStride];
@@ -3926,6 +4078,11 @@ static int32_t createCutSession(
                         std::make_move_iterator(loops2.end()));
     }
 
+    if (!cs.loops.empty() && !cs.exactMesh.tris.empty()) {
+        const auto& acc = cs.getAccel();
+        computeLoopWallClamps(cs.loops, cs.exactMesh, acc);
+    }
+
     int32_t id = 0;
     if (!gFreeSessions.empty()) {
         id = gFreeSessions.back();
@@ -3966,9 +4123,11 @@ static Mesh runSmoothBoolean(
 
     if (smoothK <= 1e-4 || loops.empty()) return exactRes;
 
-    // Interpret profileSegs cleanly (if legacy caller passes 84, map to 6 smooth arc segments)
-    int32_t segs = (profileSegs >= 3 && profileSegs <= 12) ? profileSegs : 6;
-    return applySeamFillets(exactRes, nullptr, loops, smoothK, segs);
+    SolidAccel exactAcc;
+    exactAcc.build(exactRes.tris);
+    computeLoopWallClamps(loops, exactRes, exactAcc);
+    int32_t segs = (profileSegs >= 4 && profileSegs <= 16) ? profileSegs : 10;
+    return applySeamFillets(exactRes, &exactAcc, loops, smoothK, segs);
 }
 
 } // namespace qorcut
@@ -4100,7 +4259,7 @@ QORCUT_API int32_t qorcut_cut_session_apply(
         qorcut::Mesh copy = cs->exactMesh;
         return qorcut::poolStore(std::move(copy));
     }
-    int32_t segs = (profileSegs >= 3 && profileSegs <= 12) ? profileSegs : 6;
+    int32_t segs = (profileSegs >= 4 && profileSegs <= 16) ? profileSegs : 10;
     const auto& acc = cs->getAccel();
     return qorcut::poolStore(qorcut::applySeamFillets(cs->exactMesh, &acc, cs->loops, (double)filletR, segs));
 }
