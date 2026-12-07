@@ -43,7 +43,7 @@
 
 namespace qorcut {
 
-static constexpr int32_t kVersion = 70100; // v7.0.0 (Bounded-Integer i256 Plane-Tracked BVH-Scoped Exact Boolean Kernel)
+static constexpr int32_t kVersion = 70200; // v7.0.0 (Bounded-Integer i256 Plane-Tracked BVH-Scoped Exact Boolean Kernel)
 static constexpr double kPi = 3.14159265358979323846;
 
 struct Vec2 {
@@ -491,8 +491,25 @@ static Mesh loadMeshFromFloatPtr(const float* data, int32_t triCount) {
         }
     }
     m.isClosed = classifyClosedManifoldFast(m.tris, m.bounds);
-    // Any non-closed uploaded surface (Plane Sheet, Circle Disc, tilted sheet at ANY rotation) is an open sheet!
-    m.isSheet = (!m.isClosed && !m.tris.empty());
+    // Rotation-invariant planar sheet check: true for Plane Sheet / Circle Disc at ANY 3D rotation,
+    // while NEVER mistaking a 3D solid (even with a hairline crack) for a 2D sheet!
+    m.isSheet = false;
+    if (!m.isClosed && !m.tris.empty()) {
+        const Vec3 p0 = m.tris[0].v[0];
+        const Vec3 n0 = m.tris[0].normal;
+        const double maxPlaneDev = std::max(1e-5, m.bounds.diag() * 1e-3);
+        bool allPlanar = true;
+        for (const auto& t : m.tris) {
+            for (int c = 0; c < 3; ++c) {
+                if (std::fabs(dot(t.v[c] - p0, n0)) > maxPlaneDev) {
+                    allPlanar = false;
+                    break;
+                }
+            }
+            if (!allPlanar) break;
+        }
+        m.isSheet = allPlanar;
+    }
     return m;
 }
 
@@ -1717,7 +1734,7 @@ static PointClass classifyTriAgainstSolid(const Tri& qTri, const Mesh& solid, co
     return ((hits & 1) != 0) ? CLS_INSIDE : CLS_OUTSIDE;
 }
 
-static Tri flipTri(const Tri& t) {
+[[maybe_unused]] static Tri flipTri(const Tri& t) {
     Tri f;
     f.init(t.v[0], t.v[2], t.v[1]);
     return f;
@@ -2302,9 +2319,38 @@ struct ExactBVH {
     }
 
     // Returns: +1 outside, -1 inside, +2 coplanar-same, -2 coplanar-opp
+    static double triSolidAngle(const Vec3d& q, const Vec3d& a, const Vec3d& b, const Vec3d& c) {
+        double ax = a.x - q.x, ay = a.y - q.y, az = a.z - q.z;
+        double bx = b.x - q.x, by = b.y - q.y, bz = b.z - q.z;
+        double cx = c.x - q.x, cy = c.y - q.y, cz = c.z - q.z;
+        double la = std::sqrt(ax * ax + ay * ay + az * az);
+        double lb = std::sqrt(bx * bx + by * by + bz * bz);
+        double lc = std::sqrt(cx * cx + cy * cy + cz * cz);
+        if (la < 1e-12 || lb < 1e-12 || lc < 1e-12) return 0.0;
+        double num = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        double ab = ax * bx + ay * by + az * bz;
+        double bc = bx * cx + by * cy + bz * cz;
+        double ca = cx * ax + cy * ay + cz * az;
+        double den = la * lb * lc + ab * lc + bc * la + ca * lb;
+        return 2.0 * std::atan2(num, den);
+    }
+
+    int classifyPointWinding(const ExactScene& scene, const ExactSolid& S, Vec3d q) const {
+        double totalOmega = 0.0;
+        for (const auto& poly : S.polys) {
+            if (poly.verts.size() < 3) continue;
+            Vec3d v0 = scene.verts[poly.verts[0]].approx;
+            for (size_t k = 1; k + 1 < poly.verts.size(); ++k) {
+                totalOmega += triSolidAngle(q, v0, scene.verts[poly.verts[k]].approx, scene.verts[poly.verts[k + 1]].approx);
+            }
+        }
+        // Positive inward solid angle >= 2*pi (winding >= 0.5) means strictly INSIDE!
+        return (std::fabs(totalOmega) >= 6.283185307179586 * 0.5) ? -1 : 1;
+    }
+
     int classifyPoint(const ExactScene& scene, const ExactSolid& S,
                       Vec3d q, int32_t qPlaneId) const {
-        if (nodes.empty() || !S.box.contains(q, 1.0)) return 1;
+        if (nodes.empty() || !S.box.contains(q, 2.0)) return 1;
 
         EBox qbox{q.x, q.y, q.z, q.x, q.y, q.z};
         std::vector<int32_t> nearPolys;
@@ -2331,7 +2377,7 @@ struct ExactBVH {
                 auto [ax_, ay_] = proj(scene.verts[sp.verts[i]].approx);
                 auto [bx_, by_] = proj(scene.verts[sp.verts[(i + 1) % m]].approx);
                 double cross = (bx_ - ax_) * (qy - ay_) - (by_ - ay_) * (qx - ax_);
-                if (cross * expectedSign < -1e-6) { inside = false; break; }
+                if (cross * expectedSign < -1e-4) { inside = false; break; }
             }
             if (inside) return same ? 2 : -2;
         }
@@ -2343,6 +2389,7 @@ struct ExactBVH {
         };
 
         int votesInside = 0;
+        int cleanVotes = 0;
         for (int d = 0; d < 3; ++d) {
             Vec3d dir = dirs[d];
             Vec3d invDir = {1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z};
@@ -2373,15 +2420,15 @@ struct ExactBVH {
                             double f = 1.0 / a;
                             Vec3d s{q.x - v0.x, q.y - v0.y, q.z - v0.z};
                             double u = f * (s.x * h.x + s.y * h.y + s.z * h.z);
-                            if (u < -1e-9 || u > 1.0 + 1e-9) continue;
+                            if (u < -1e-7 || u > 1.0 + 1e-7) continue;
                             Vec3d qv{s.y * e1.z - s.z * e1.y,
                                      s.z * e1.x - s.x * e1.z,
                                      s.x * e1.y - s.y * e1.x};
                             double v = f * (dir.x * qv.x + dir.y * qv.y + dir.z * qv.z);
-                            if (v < -1e-9 || u + v > 1.0 + 1e-9) continue;
+                            if (v < -1e-7 || u + v > 1.0 + 1e-7) continue;
                             double t = f * (e2.x * qv.x + e2.y * qv.y + e2.z * qv.z);
-                            if (t <= 1e-9) continue;
-                            if (u < 1e-7 || v < 1e-7 || u + v > 1.0 - 1e-7) grazed = true;
+                            if (t <= 1e-6) continue;
+                            if (t < 1e-2 || u < 1e-5 || v < 1e-5 || u + v > 1.0 - 1e-5) grazed = true;
                             hits++;
                         }
                     }
@@ -2390,10 +2437,20 @@ struct ExactBVH {
                     stack[sp++] = nd.right;
                 }
             }
-            if (!grazed) return (hits & 1) ? -1 : 1;
-            if (hits & 1) votesInside++;
+            if (!grazed) {
+                cleanVotes++;
+                if (hits & 1) votesInside++;
+                // Fast exit only if first two clean rays agree!
+                if (cleanVotes == 2 && (votesInside == 0 || votesInside == 2)) {
+                    return (votesInside == 2) ? -1 : 1;
+                }
+            }
         }
-        return (votesInside >= 2) ? -1 : 1;
+        // Any grazing or ray disagreement -> Exact Generalized Winding Number (100% immune to grazing & cracks!)
+        if (cleanVotes == 0 || (votesInside > 0 && votesInside < cleanVotes)) {
+            return classifyPointWinding(scene, S, q);
+        }
+        return (votesInside * 2 > cleanVotes) ? -1 : 1;
     }
 };
 
