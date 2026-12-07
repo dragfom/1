@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <numeric>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,7 +43,7 @@
 
 namespace qorcut {
 
-static constexpr int32_t kVersion = 60000; // v6.0.0 (Sub-ms Reflex EarClip + Y-Slice Twist/Bend + O(log N) Dipole BVH GWN)
+static constexpr int32_t kVersion = 70000; // v7.0.0 (Bounded-Integer i256 Plane-Tracked BVH-Scoped Exact Boolean Kernel)
 static constexpr double kPi = 3.14159265358979323846;
 
 struct Vec2 {
@@ -370,11 +372,14 @@ struct Tri {
     }
 };
 
+namespace exact_bvh { struct ExactCache; }
+
 struct Mesh {
     std::vector<Tri> tris;
     AABB bounds;
     bool isClosed = true;
     bool isSheet = false;
+    std::shared_ptr<exact_bvh::ExactCache> exactCache;
 };
 
 static inline uint64_t splitmix64(uint64_t x) {
@@ -1897,13 +1902,1009 @@ static Mesh runOpenSheetVsOpenSheet(const Mesh& A, const Mesh& B, OpCode op, dou
 }
 
 // ============================================================================
+// Qorcut v7.0.0 Exact Kernel — Bounded-Integer i256 Plane-Tracked BVH-Scoped Boolean
+// Zero floating-point eps in topology, zero heap BigInts, zero bit-width growth
+// across unlimited chained cuts, dynamic local AABB normalization ([-2^17, +2^17]).
+// ============================================================================
+namespace exact_bvh {
+
+struct i256 {
+    uint64_t w[4];
+
+    constexpr i256() : w{0, 0, 0, 0} {}
+    constexpr i256(int64_t v) {
+        w[0] = static_cast<uint64_t>(v);
+        uint64_t s = (v < 0) ? ~uint64_t(0) : uint64_t(0);
+        w[1] = w[2] = w[3] = s;
+    }
+    constexpr i256(__int128 v) {
+        w[0] = static_cast<uint64_t>(v);
+        w[1] = static_cast<uint64_t>(static_cast<unsigned __int128>(v) >> 64);
+        uint64_t s = (v < 0) ? ~uint64_t(0) : uint64_t(0);
+        w[2] = w[3] = s;
+    }
+
+    inline bool isZero() const { return (w[0] | w[1] | w[2] | w[3]) == 0; }
+    inline bool isNeg() const { return (w[3] >> 63) != 0; }
+    inline int sign() const { return isZero() ? 0 : (isNeg() ? -1 : 1); }
+
+    inline i256 operator-() const {
+        i256 r;
+        unsigned __int128 c = 1;
+        for (int i = 0; i < 4; ++i) {
+            c += static_cast<unsigned __int128>(~w[i]);
+            r.w[i] = static_cast<uint64_t>(c);
+            c >>= 64;
+        }
+        return r;
+    }
+    inline i256 operator+(const i256& b) const {
+        i256 r;
+        unsigned __int128 c = 0;
+        for (int i = 0; i < 4; ++i) {
+            c += static_cast<unsigned __int128>(w[i]) + b.w[i];
+            r.w[i] = static_cast<uint64_t>(c);
+            c >>= 64;
+        }
+        return r;
+    }
+    inline i256 operator-(const i256& b) const { return *this + (-b); }
+
+    static inline i256 mul64(const i256& a, int64_t b) {
+        if (b == 0 || a.isZero()) return i256(int64_t(0));
+        bool neg = a.isNeg() ^ (b < 0);
+        i256 ua = a.isNeg() ? -a : a;
+        uint64_t ub = (b < 0) ? static_cast<uint64_t>(-(__int128)b) : static_cast<uint64_t>(b);
+
+        i256 r;
+        unsigned __int128 carry = 0;
+        for (int i = 0; i < 4; ++i) {
+            unsigned __int128 prod = static_cast<unsigned __int128>(ua.w[i]) * ub + carry;
+            r.w[i] = static_cast<uint64_t>(prod);
+            carry = prod >> 64;
+        }
+        return neg ? -r : r;
+    }
+    static inline i256 mul128_64(__int128 a, int64_t b) { return mul64(i256(a), b); }
+
+    double toDouble() const {
+        if (isZero()) return 0.0;
+        bool neg = isNeg();
+        i256 u = neg ? -(*this) : *this;
+        double res = static_cast<double>(u.w[3]) * 6277101735386680763835789423207666416102355444464034512896.0
+                   + static_cast<double>(u.w[2]) * 340282366920938463463374607431768211456.0
+                   + static_cast<double>(u.w[1]) * 18446744073709551616.0
+                   + static_cast<double>(u.w[0]);
+        return neg ? -res : res;
+    }
+};
+
+// Dynamic quantization range: [-Q_LIMIT, +Q_LIMIT] with Q_LIMIT = 2^17 = 131072 (18-bit signed)
+// Guaranteed zero overflow: normal <= 2^37, d <= 3*2^54 (fits int64_t), side <= 2^172 (fits i256).
+static constexpr int64_t Q_LIMIT = 131072; // 2^17
+static constexpr int64_t Q_SAFE_MAX = 200000; // hard cap for reusing cached ExactScene (< 2^18)
+
+struct Vec3i { int64_t x, y, z; };
+struct Vec3d { double x, y, z; };
+
+static inline int64_t gcd64(int64_t a, int64_t b) {
+    a = a < 0 ? -a : a;
+    b = b < 0 ? -b : b;
+    while (b) { int64_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+struct ExactPlane {
+    int64_t a, b, c, d;
+
+    static ExactPlane fromPoints(Vec3i p0, Vec3i p1, Vec3i p2) {
+        int64_t ux = p1.x - p0.x, uy = p1.y - p0.y, uz = p1.z - p0.z;
+        int64_t vx = p2.x - p0.x, vy = p2.y - p0.y, vz = p2.z - p0.z;
+        int64_t nx = uy * vz - uz * vy;
+        int64_t ny = uz * vx - ux * vz;
+        int64_t nz = ux * vy - uy * vx;
+        int64_t g = gcd64(gcd64(nx, ny), nz);
+        if (g > 1) { nx /= g; ny /= g; nz /= g; }
+        int64_t dd = -(nx * p0.x + ny * p0.y + nz * p0.z);
+        return {nx, ny, nz, dd};
+    }
+
+    bool valid() const { return (a | b | c) != 0; }
+    ExactPlane flipped() const { return {-a, -b, -c, -d}; }
+    bool samePlane(const ExactPlane& o) const { return a == o.a && b == o.b && c == o.c && d == o.d; }
+    bool oppositePlane(const ExactPlane& o) const { return a == -o.a && b == -o.b && c == -o.c && d == -o.d; }
+    bool parallel(const ExactPlane& o) const {
+        return (__int128)b * o.c == (__int128)c * o.b &&
+               (__int128)c * o.a == (__int128)a * o.c &&
+               (__int128)a * o.b == (__int128)b * o.a;
+    }
+};
+
+struct ExactVertex {
+    i256 x, y, z, w; // always w > 0
+    Vec3d approx;
+
+    static ExactVertex fromInt(Vec3i p) {
+        ExactVertex v;
+        v.x = i256(p.x); v.y = i256(p.y); v.z = i256(p.z); v.w = i256(int64_t(1));
+        v.approx = {double(p.x), double(p.y), double(p.z)};
+        return v;
+    }
+
+    static bool intersect3Planes(const ExactPlane& p1, const ExactPlane& p2, const ExactPlane& p3, ExactVertex& out) {
+        __int128 m23_bc = (__int128)p2.b * p3.c - (__int128)p2.c * p3.b;
+        __int128 m23_ca = (__int128)p2.c * p3.a - (__int128)p2.a * p3.c;
+        __int128 m23_ab = (__int128)p2.a * p3.b - (__int128)p2.b * p3.a;
+
+        i256 W = i256::mul128_64(m23_bc, p1.a)
+               + i256::mul128_64(m23_ca, p1.b)
+               + i256::mul128_64(m23_ab, p1.c);
+        if (W.isZero()) return false;
+
+        __int128 m12_bc = (__int128)p1.b * p2.c - (__int128)p1.c * p2.b;
+        __int128 m12_ca = (__int128)p1.c * p2.a - (__int128)p1.a * p2.c;
+        __int128 m12_ab = (__int128)p1.a * p2.b - (__int128)p1.b * p2.a;
+
+        __int128 m31_bc = (__int128)p3.b * p1.c - (__int128)p3.c * p1.b;
+        __int128 m31_ca = (__int128)p3.c * p1.a - (__int128)p3.a * p1.c;
+        __int128 m31_ab = (__int128)p3.a * p1.b - (__int128)p3.b * p1.a;
+
+        i256 X = -(i256::mul128_64(m23_bc, p1.d) + i256::mul128_64(m31_bc, p2.d) + i256::mul128_64(m12_bc, p3.d));
+        i256 Y = -(i256::mul128_64(m23_ca, p1.d) + i256::mul128_64(m31_ca, p2.d) + i256::mul128_64(m12_ca, p3.d));
+        i256 Z = -(i256::mul128_64(m23_ab, p1.d) + i256::mul128_64(m31_ab, p2.d) + i256::mul128_64(m12_ab, p3.d));
+
+        if (W.isNeg()) { W = -W; X = -X; Y = -Y; Z = -Z; }
+
+        out.x = X; out.y = Y; out.z = Z; out.w = W;
+        double invW = 1.0 / W.toDouble();
+        out.approx = {X.toDouble() * invW, Y.toDouble() * invW, Z.toDouble() * invW};
+        return true;
+    }
+
+    static inline int side(const ExactPlane& p, const ExactVertex& v) {
+        i256 val = i256::mul64(v.x, p.a)
+                 + i256::mul64(v.y, p.b)
+                 + i256::mul64(v.z, p.c)
+                 + i256::mul64(v.w, p.d);
+        return val.sign();
+    }
+};
+
+struct EBox {
+    double minx = 1e30, miny = 1e30, minz = 1e30;
+    double maxx = -1e30, maxy = -1e30, maxz = -1e30;
+
+    void expand(Vec3d p) {
+        if (p.x < minx) minx = p.x;
+        if (p.x > maxx) maxx = p.x;
+        if (p.y < miny) miny = p.y;
+        if (p.y > maxy) maxy = p.y;
+        if (p.z < minz) minz = p.z;
+        if (p.z > maxz) maxz = p.z;
+    }
+    void expand(const EBox& o) {
+        if (o.minx < minx) minx = o.minx;
+        if (o.maxx > maxx) maxx = o.maxx;
+        if (o.miny < miny) miny = o.miny;
+        if (o.maxy > maxy) maxy = o.maxy;
+        if (o.minz < minz) minz = o.minz;
+        if (o.maxz > maxz) maxz = o.maxz;
+    }
+    bool overlaps(const EBox& o, double pad = 1e-3) const {
+        return !(maxx + pad < o.minx || o.maxx + pad < minx ||
+                 maxy + pad < o.miny || o.maxy + pad < miny ||
+                 maxz + pad < o.minz || o.maxz + pad < minz);
+    }
+    bool contains(Vec3d p, double pad = 1e-1) const {
+        return p.x >= minx - pad && p.x <= maxx + pad &&
+               p.y >= miny - pad && p.y <= maxy + pad &&
+               p.z >= minz - pad && p.z <= maxz + pad;
+    }
+};
+
+struct ConvexPoly {
+    int32_t plane_id;
+    std::vector<int32_t> verts;
+    std::vector<int32_t> edge_planes;
+    EBox box;
+    uint8_t srcTag = 0; // 0 = from A, 1 = from B
+};
+
+struct ExactSolid {
+    std::vector<ConvexPoly> polys;
+    EBox box;
+};
+
+struct ExactScene {
+    std::vector<ExactPlane> planes;
+    std::vector<ExactVertex> verts;
+    Vec3 center{0, 0, 0};
+    double scaleToInt = 1.0;
+    double invScale = 1.0;
+
+    int32_t addPlane(const ExactPlane& p) {
+        planes.push_back(p);
+        return static_cast<int32_t>(planes.size() - 1);
+    }
+    int32_t addVertex(const ExactVertex& v) {
+        verts.push_back(v);
+        return static_cast<int32_t>(verts.size() - 1);
+    }
+    void recomputeBox(ConvexPoly& poly) const {
+        poly.box = EBox{};
+        for (int32_t vi : poly.verts) poly.box.expand(verts[vi].approx);
+    }
+
+    int splitPoly(const ConvexPoly& poly, int32_t cut_pid, ConvexPoly& posOut, ConvexPoly& negOut) {
+        const ExactPlane cutP = planes[cut_pid];
+        const size_t n = poly.verts.size();
+        if (n < 3) return 0;
+
+        int stackSides[128];
+        std::vector<int> heapSides;
+        int* sides = stackSides;
+        if (n > 128) {
+            heapSides.resize(n);
+            sides = heapSides.data();
+        }
+
+        bool hasPos = false, hasNeg = false;
+        for (size_t i = 0; i < n; ++i) {
+            int s = ExactVertex::side(cutP, verts[poly.verts[i]]);
+            sides[i] = s;
+            if (s > 0) hasPos = true;
+            else if (s < 0) hasNeg = true;
+        }
+        if (!hasPos && !hasNeg) return 0;
+        if (!hasNeg) return 1;
+        if (!hasPos) return -1;
+
+        posOut.plane_id = poly.plane_id; posOut.srcTag = poly.srcTag;
+        posOut.verts.clear(); posOut.edge_planes.clear();
+        negOut.plane_id = poly.plane_id; negOut.srcTag = poly.srcTag;
+        negOut.verts.clear(); negOut.edge_planes.clear();
+
+        const ExactPlane faceP = planes[poly.plane_id];
+
+        for (size_t i = 0; i < n; ++i) {
+            size_t j = (i + 1) % n;
+            int32_t vi = poly.verts[i];
+            int32_t ep = poly.edge_planes[i];
+            int si = sides[i], sj = sides[j];
+
+            if (si >= 0) {
+                posOut.verts.push_back(vi);
+                if (sj >= 0) posOut.edge_planes.push_back(ep);
+            }
+            if (si <= 0) {
+                negOut.verts.push_back(vi);
+                if (sj <= 0) negOut.edge_planes.push_back(ep);
+            }
+
+            if ((si > 0 && sj < 0) || (si < 0 && sj > 0)) {
+                ExactVertex iv;
+                if (!ExactVertex::intersect3Planes(faceP, planes[ep], cutP, iv)) return 0;
+                int32_t ivi = addVertex(iv);
+                if (si > 0) {
+                    posOut.edge_planes.push_back(ep);
+                    posOut.verts.push_back(ivi);
+                    posOut.edge_planes.push_back(cut_pid);
+
+                    negOut.verts.push_back(ivi);
+                    negOut.edge_planes.push_back(ep);
+                } else {
+                    negOut.edge_planes.push_back(ep);
+                    negOut.verts.push_back(ivi);
+                    negOut.edge_planes.push_back(cut_pid);
+
+                    posOut.verts.push_back(ivi);
+                    posOut.edge_planes.push_back(ep);
+                }
+            } else if (si == 0 && sj < 0) {
+                posOut.edge_planes.push_back(cut_pid);
+            } else if (si == 0 && sj > 0) {
+                negOut.edge_planes.push_back(cut_pid);
+            }
+        }
+
+        recomputeBox(posOut);
+        recomputeBox(negOut);
+        return 2;
+    }
+};
+
+struct ExactCache {
+    std::shared_ptr<ExactScene> scene;
+    ExactSolid solid;
+};
+
+struct BVHNode {
+    EBox box;
+    int32_t left = -1;
+    int32_t right = -1;
+    int32_t start = 0;
+    int32_t count = 0;
+};
+
+struct ExactBVH {
+    std::vector<BVHNode> nodes;
+    std::vector<int32_t> indices;
+
+    void build(const std::vector<ConvexPoly>& polys) {
+        nodes.clear();
+        indices.resize(polys.size());
+        std::iota(indices.begin(), indices.end(), 0);
+        if (polys.empty()) return;
+        nodes.reserve(polys.size() * 2);
+        buildRec(polys, 0, static_cast<int32_t>(polys.size()));
+    }
+
+    int32_t buildRec(const std::vector<ConvexPoly>& polys, int32_t start, int32_t end) {
+        int32_t idx = static_cast<int32_t>(nodes.size());
+        nodes.emplace_back();
+        EBox b;
+        for (int32_t i = start; i < end; ++i) b.expand(polys[indices[i]].box);
+        nodes[idx].box = b;
+        int32_t count = end - start;
+        if (count <= 4) {
+            nodes[idx].start = start;
+            nodes[idx].count = count;
+            return idx;
+        }
+        double dx = b.maxx - b.minx, dy = b.maxy - b.miny, dz = b.maxz - b.minz;
+        int axis = (dx >= dy && dx >= dz) ? 0 : (dy >= dz ? 1 : 2);
+        int32_t mid = (start + end) / 2;
+        std::nth_element(indices.begin() + start, indices.begin() + mid, indices.begin() + end,
+            [&](int32_t a, int32_t b_) {
+                const EBox& ba = polys[a].box;
+                const EBox& bb = polys[b_].box;
+                if (axis == 0) return (ba.minx + ba.maxx) < (bb.minx + bb.maxx);
+                if (axis == 1) return (ba.miny + ba.maxy) < (bb.miny + bb.maxy);
+                return (ba.minz + ba.maxz) < (bb.minz + bb.maxz);
+            });
+        int32_t l = buildRec(polys, start, mid);
+        int32_t r = buildRec(polys, mid, end);
+        nodes[idx].left = l;
+        nodes[idx].right = r;
+        return idx;
+    }
+
+    void queryOverlap(const EBox& qbox, std::vector<int32_t>& out) const {
+        if (nodes.empty()) return;
+        int32_t stack[128];
+        int sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0) {
+            const BVHNode& nd = nodes[stack[--sp]];
+            if (!nd.box.overlaps(qbox)) continue;
+            if (nd.count > 0) {
+                for (int32_t i = 0; i < nd.count; ++i) out.push_back(indices[nd.start + i]);
+            } else if (sp < 126) {
+                stack[sp++] = nd.left;
+                stack[sp++] = nd.right;
+            }
+        }
+    }
+
+    static inline bool rayHitsAABB(Vec3d orig, Vec3d invDir, const EBox& b) {
+        double t1 = (b.minx - orig.x) * invDir.x;
+        double t2 = (b.maxx - orig.x) * invDir.x;
+        double tmin = std::min(t1, t2), tmax = std::max(t1, t2);
+
+        t1 = (b.miny - orig.y) * invDir.y;
+        t2 = (b.maxy - orig.y) * invDir.y;
+        tmin = std::max(tmin, std::min(t1, t2));
+        tmax = std::min(tmax, std::max(t1, t2));
+
+        t1 = (b.minz - orig.z) * invDir.z;
+        t2 = (b.maxz - orig.z) * invDir.z;
+        tmin = std::max(tmin, std::min(t1, t2));
+        tmax = std::min(tmax, std::max(t1, t2));
+        return tmax >= std::max(0.0, tmin);
+    }
+
+    // Returns: +1 outside, -1 inside, +2 coplanar-same, -2 coplanar-opp
+    int classifyPoint(const ExactScene& scene, const ExactSolid& S,
+                      Vec3d q, int32_t qPlaneId) const {
+        if (nodes.empty() || !S.box.contains(q, 1.0)) return 1;
+
+        EBox qbox{q.x, q.y, q.z, q.x, q.y, q.z};
+        std::vector<int32_t> nearPolys;
+        queryOverlap(qbox, nearPolys);
+        const ExactPlane& qP = scene.planes[qPlaneId];
+        for (int32_t pi : nearPolys) {
+            const ConvexPoly& sp = S.polys[pi];
+            const ExactPlane& sP = scene.planes[sp.plane_id];
+            bool same = qP.samePlane(sP);
+            bool opp  = !same && qP.oppositePlane(sP);
+            if (!same && !opp) continue;
+            int64_t ax = std::abs(sP.a), ay = std::abs(sP.b), az = std::abs(sP.c);
+            int drop = (ax >= ay && ax >= az) ? 0 : (ay >= az ? 1 : 2);
+            auto proj = [drop](Vec3d v) -> std::pair<double, double> {
+                if (drop == 0) return {v.y, v.z};
+                if (drop == 1) return {v.z, v.x};
+                return {v.x, v.y};
+            };
+            auto [qx, qy] = proj(q);
+            double expectedSign = (drop == 0 ? sP.a : (drop == 1 ? sP.b : sP.c)) > 0 ? 1.0 : -1.0;
+            bool inside = true;
+            size_t m = sp.verts.size();
+            for (size_t i = 0; i < m; ++i) {
+                auto [ax_, ay_] = proj(scene.verts[sp.verts[i]].approx);
+                auto [bx_, by_] = proj(scene.verts[sp.verts[(i + 1) % m]].approx);
+                double cross = (bx_ - ax_) * (qy - ay_) - (by_ - ay_) * (qx - ax_);
+                if (cross * expectedSign < -1e-6) { inside = false; break; }
+            }
+            if (inside) return same ? 2 : -2;
+        }
+
+        static constexpr Vec3d dirs[3] = {
+            {0.8191520442889918, 0.4226182617406994, 0.3882285676537810},
+            {0.3173046451969681, 0.8763066800438636, 0.3627804258529684},
+            {0.4493189681866141, 0.2923717047227368, 0.8443279255020151}
+        };
+
+        int votesInside = 0;
+        for (int d = 0; d < 3; ++d) {
+            Vec3d dir = dirs[d];
+            Vec3d invDir = {1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z};
+            int hits = 0;
+            bool grazed = false;
+
+            int32_t stack[128];
+            int sp = 0;
+            stack[sp++] = 0;
+            while (sp > 0) {
+                const BVHNode& nd = nodes[stack[--sp]];
+                if (!rayHitsAABB(q, invDir, nd.box)) continue;
+                if (nd.count > 0) {
+                    for (int32_t i = 0; i < nd.count; ++i) {
+                        const ConvexPoly& poly = S.polys[indices[nd.start + i]];
+                        if (!rayHitsAABB(q, invDir, poly.box)) continue;
+                        Vec3d v0 = scene.verts[poly.verts[0]].approx;
+                        for (size_t k = 1; k + 1 < poly.verts.size(); ++k) {
+                            Vec3d v1 = scene.verts[poly.verts[k]].approx;
+                            Vec3d v2 = scene.verts[poly.verts[k + 1]].approx;
+                            Vec3d e1{v1.x - v0.x, v1.y - v0.y, v1.z - v0.z};
+                            Vec3d e2{v2.x - v0.x, v2.y - v0.y, v2.z - v0.z};
+                            Vec3d h{dir.y * e2.z - dir.z * e2.y,
+                                    dir.z * e2.x - dir.x * e2.z,
+                                    dir.x * e2.y - dir.y * e2.x};
+                            double a = e1.x * h.x + e1.y * h.y + e1.z * h.z;
+                            if (std::fabs(a) < 1e-12) continue;
+                            double f = 1.0 / a;
+                            Vec3d s{q.x - v0.x, q.y - v0.y, q.z - v0.z};
+                            double u = f * (s.x * h.x + s.y * h.y + s.z * h.z);
+                            if (u < -1e-9 || u > 1.0 + 1e-9) continue;
+                            Vec3d qv{s.y * e1.z - s.z * e1.y,
+                                     s.z * e1.x - s.x * e1.z,
+                                     s.x * e1.y - s.y * e1.x};
+                            double v = f * (dir.x * qv.x + dir.y * qv.y + dir.z * qv.z);
+                            if (v < -1e-9 || u + v > 1.0 + 1e-9) continue;
+                            double t = f * (e2.x * qv.x + e2.y * qv.y + e2.z * qv.z);
+                            if (t <= 1e-9) continue;
+                            if (u < 1e-7 || v < 1e-7 || u + v > 1.0 - 1e-7) grazed = true;
+                            hits++;
+                        }
+                    }
+                } else if (sp < 126) {
+                    stack[sp++] = nd.left;
+                    stack[sp++] = nd.right;
+                }
+            }
+            if (!grazed) return (hits & 1) ? -1 : 1;
+            if (hits & 1) votesInside++;
+        }
+        return (votesInside >= 2) ? -1 : 1;
+    }
+};
+
+struct CellHash3 {
+    size_t operator()(const std::array<int32_t, 3>& k) const {
+        uint64_t h = static_cast<uint64_t>(k[0]) * 73856093ULL
+                   ^ static_cast<uint64_t>(k[1]) * 19349663ULL
+                   ^ static_cast<uint64_t>(k[2]) * 83492791ULL;
+        return static_cast<size_t>(h);
+    }
+};
+
+static ExactSolid importMeshToScene(ExactScene& scene, const Mesh& M, uint8_t srcTag) {
+    // Quantize & weld triangle soup vertices into exact integer vertices
+    std::unordered_map<std::array<int32_t, 3>, int32_t, CellHash3> vWelder;
+    vWelder.reserve(M.tris.size() * 2);
+    std::vector<Vec3i> qpts;
+    std::vector<int32_t> svids;
+    qpts.reserve(M.tris.size());
+    svids.reserve(M.tris.size());
+
+    auto getLocalV = [&](const Vec3& p) -> int32_t {
+        int32_t qx = static_cast<int32_t>(std::llround((p.x - scene.center.x) * scene.scaleToInt));
+        int32_t qy = static_cast<int32_t>(std::llround((p.y - scene.center.y) * scene.scaleToInt));
+        int32_t qz = static_cast<int32_t>(std::llround((p.z - scene.center.z) * scene.scaleToInt));
+        std::array<int32_t, 3> key{qx, qy, qz};
+        auto it = vWelder.find(key);
+        if (it != vWelder.end()) return it->second;
+        int32_t id = static_cast<int32_t>(qpts.size());
+        vWelder[key] = id;
+        Vec3i qi{qx, qy, qz};
+        qpts.push_back(qi);
+        svids.push_back(scene.addVertex(ExactVertex::fromInt(qi)));
+        return id;
+    };
+
+    std::vector<std::array<int32_t, 3>> tris;
+    tris.reserve(M.tris.size());
+    for (const auto& t : M.tris) {
+        int32_t a = getLocalV(t.v[0]);
+        int32_t b = getLocalV(t.v[1]);
+        int32_t c = getLocalV(t.v[2]);
+        if (a != b && b != c && c != a) tris.push_back({a, b, c});
+    }
+
+    auto edgeKey = [](int32_t u, int32_t v) -> uint64_t {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(u)) << 32) | static_cast<uint32_t>(v);
+    };
+
+    std::vector<int32_t> triPid(tris.size(), -1);
+    std::unordered_map<uint64_t, int32_t> halfEdgeToTri;
+    halfEdgeToTri.reserve(tris.size() * 3);
+
+    for (size_t t = 0; t < tris.size(); ++t) {
+        auto [a, b, c] = tris[t];
+        ExactPlane p = ExactPlane::fromPoints(qpts[a], qpts[b], qpts[c]);
+        if (!p.valid()) continue;
+        triPid[t] = scene.addPlane(p);
+        halfEdgeToTri[edgeKey(a, b)] = static_cast<int32_t>(t);
+        halfEdgeToTri[edgeKey(b, c)] = static_cast<int32_t>(t);
+        halfEdgeToTri[edgeKey(c, a)] = static_cast<int32_t>(t);
+    }
+
+    std::unordered_map<uint64_t, int32_t> canonicalCoplanarEP;
+    auto getCanonicalEdgePlane = [&](int32_t u, int32_t v, const ExactPlane& faceP) -> int32_t {
+        int32_t lo = std::min(u, v), hi = std::max(u, v);
+        uint64_t key = edgeKey(lo, hi);
+        auto it = canonicalCoplanarEP.find(key);
+        if (it != canonicalCoplanarEP.end()) return it->second;
+
+        Vec3i p0 = qpts[lo], p1 = qpts[hi];
+        int64_t ax = std::abs(faceP.a), ay = std::abs(faceP.b), az = std::abs(faceP.c);
+        Vec3i p2 = p0;
+        if (ax >= ay && ax >= az) p2.x += 1;
+        else if (ay >= ax && ay >= az) p2.y += 1;
+        else p2.z += 1;
+        int32_t pid = scene.addPlane(ExactPlane::fromPoints(p0, p1, p2));
+        canonicalCoplanarEP[key] = pid;
+        return pid;
+    };
+
+    ExactSolid solid;
+    solid.polys.reserve(tris.size());
+    for (size_t t = 0; t < tris.size(); ++t) {
+        if (triPid[t] < 0) continue;
+        auto [a, b, c] = tris[t];
+        int32_t vs[3] = {a, b, c};
+        ConvexPoly poly;
+        poly.plane_id = triPid[t];
+        poly.srcTag = srcTag;
+        const ExactPlane myP = scene.planes[triPid[t]];
+
+        for (int k = 0; k < 3; ++k) {
+            int32_t u = vs[k], v = vs[(k + 1) % 3];
+            poly.verts.push_back(svids[u]);
+            int32_t ep = -1;
+            auto it = halfEdgeToTri.find(edgeKey(v, u));
+            if (it != halfEdgeToTri.end() && triPid[it->second] >= 0) {
+                int32_t nPid = triPid[it->second];
+                if (!myP.parallel(scene.planes[nPid])) ep = nPid;
+            }
+            if (ep < 0) ep = getCanonicalEdgePlane(u, v, myP);
+            poly.edge_planes.push_back(ep);
+        }
+        scene.recomputeBox(poly);
+        solid.box.expand(poly.box);
+        solid.polys.push_back(std::move(poly));
+    }
+    return solid;
+}
+
+static void splitAgainstOther(ExactScene& scene,
+                              const ExactSolid& src,
+                              const ExactSolid& cutter,
+                              const ExactBVH& cutterBVH,
+                              std::vector<ConvexPoly>& outPieces) {
+    std::vector<int32_t> cands;
+    std::vector<ConvexPoly> cur, next;
+    for (const auto& p : src.polys) {
+        if (!p.box.overlaps(cutter.box)) {
+            outPieces.push_back(p);
+            continue;
+        }
+        cands.clear();
+        cutterBVH.queryOverlap(p.box, cands);
+        if (cands.empty()) {
+            outPieces.push_back(p);
+            continue;
+        }
+
+        cur.clear();
+        cur.push_back(p);
+
+        for (int32_t ci : cands) {
+            const ConvexPoly& cp = cutter.polys[ci];
+            const ExactPlane cPlane = scene.planes[cp.plane_id];
+            const ExactPlane pPlane = scene.planes[p.plane_id];
+
+            if (pPlane.samePlane(cPlane) || pPlane.oppositePlane(cPlane)) {
+                for (int32_t ep : cp.edge_planes) {
+                    next.clear();
+                    for (auto& piece : cur) {
+                        if (!piece.box.overlaps(cp.box)) { next.push_back(std::move(piece)); continue; }
+                        ConvexPoly posP, negP;
+                        int r = scene.splitPoly(piece, ep, posP, negP);
+                        if (r == 2) {
+                            if (posP.verts.size() >= 3) next.push_back(std::move(posP));
+                            if (negP.verts.size() >= 3) next.push_back(std::move(negP));
+                        } else {
+                            next.push_back(std::move(piece));
+                        }
+                    }
+                    cur.swap(next);
+                }
+                continue;
+            }
+
+            bool cpPos = false, cpNeg = false, cpOn = false;
+            for (int32_t vi : cp.verts) {
+                int s = ExactVertex::side(pPlane, scene.verts[vi]);
+                if (s > 0) cpPos = true; else if (s < 0) cpNeg = true; else cpOn = true;
+            }
+            if (!((cpPos && cpNeg) || cpOn)) continue;
+
+            next.clear();
+            for (auto& piece : cur) {
+                if (!piece.box.overlaps(cp.box)) { next.push_back(std::move(piece)); continue; }
+                ConvexPoly posP, negP;
+                int r = scene.splitPoly(piece, cp.plane_id, posP, negP);
+                if (r == 2) {
+                    if (posP.verts.size() >= 3) next.push_back(std::move(posP));
+                    if (negP.verts.size() >= 3) next.push_back(std::move(negP));
+                } else {
+                    next.push_back(std::move(piece));
+                }
+            }
+            cur.swap(next);
+        }
+
+        for (auto& piece : cur) outPieces.push_back(std::move(piece));
+    }
+}
+
+static inline Vec3d polyCentroid(const ExactScene& scene, const ConvexPoly& p) {
+    double cx = 0, cy = 0, cz = 0;
+    for (int32_t vi : p.verts) {
+        Vec3d v = scene.verts[vi].approx;
+        cx += v.x; cy += v.y; cz += v.z;
+    }
+    double inv = 1.0 / double(p.verts.size());
+    return {cx * inv, cy * inv, cz * inv};
+}
+
+static void flipPoly(ExactScene& scene, ConvexPoly& p) {
+    p.plane_id = scene.addPlane(scene.planes[p.plane_id].flipped());
+    std::reverse(p.verts.begin(), p.verts.end());
+    size_t n = p.edge_planes.size();
+    std::vector<int32_t> newEP(n);
+    for (size_t i = 0; i < n; ++i) newEP[i] = p.edge_planes[(n - 2 - i + n) % n];
+    p.edge_planes = std::move(newEP);
+}
+
+static void tessellateToMesh(const ExactScene& scene, const ExactSolid& solid,
+                             Mesh& out, std::vector<uint8_t>* outTriSrc) {
+    auto mul256Equal = [](const i256& a, const i256& wb, const i256& b, const i256& wa) -> bool {
+        if (a.isZero() && b.isZero()) return true;
+        if (a.isNeg() != b.isNeg()) return false;
+        i256 ua = a.isNeg() ? -a : a;
+        i256 ub = b.isNeg() ? -b : b;
+        auto mul512 = [](const i256& x, const i256& y) {
+            std::array<uint64_t, 8> r = {0,0,0,0,0,0,0,0};
+            for (int i = 0; i < 4; ++i) {
+                unsigned __int128 carry = 0;
+                for (int j = 0; j < 4; ++j) {
+                    unsigned __int128 cur = static_cast<unsigned __int128>(x.w[i]) * y.w[j] + r[i + j] + carry;
+                    r[i + j] = static_cast<uint64_t>(cur);
+                    carry = cur >> 64;
+                }
+                r[i + 4] += static_cast<uint64_t>(carry);
+            }
+            return r;
+        };
+        return mul512(ua, wb) == mul512(ub, wa);
+    };
+    auto exactVertEqual = [&](int32_t va, int32_t vb) -> bool {
+        if (va == vb) return true;
+        const ExactVertex& A = scene.verts[va];
+        const ExactVertex& B = scene.verts[vb];
+        return mul256Equal(A.x, B.w, B.x, A.w) &&
+               mul256Equal(A.y, B.w, B.y, A.w) &&
+               mul256Equal(A.z, B.w, B.z, A.w);
+    };
+
+    double span = std::max({solid.box.maxx - solid.box.minx,
+                            solid.box.maxy - solid.box.miny,
+                            solid.box.maxz - solid.box.minz, 1.0});
+    double weldInv = 4.0;
+    double gridInv = 16.0 / span;
+
+    std::unordered_map<std::array<int32_t, 3>, std::vector<int32_t>, CellHash3> weldBuckets;
+    std::unordered_map<std::array<int32_t, 3>, std::vector<int32_t>, CellHash3> tGrid;
+    weldBuckets.reserve(solid.polys.size() * 2);
+    tGrid.reserve(1024);
+
+    std::vector<int32_t> uniqueSceneVid;
+    std::vector<Vec3d> uniquePos;
+    std::vector<Vec3> uniqueWorld;
+    std::unordered_map<int32_t, int32_t> sceneToUid;
+    sceneToUid.reserve(solid.polys.size() * 3);
+
+    auto getUid = [&](int32_t sceneVid) -> int32_t {
+        auto sit = sceneToUid.find(sceneVid);
+        if (sit != sceneToUid.end()) return sit->second;
+        Vec3d p = scene.verts[sceneVid].approx;
+        int32_t bx = static_cast<int32_t>(std::floor(p.x * weldInv));
+        int32_t by = static_cast<int32_t>(std::floor(p.y * weldInv));
+        int32_t bz = static_cast<int32_t>(std::floor(p.z * weldInv));
+        for (int dx = -1; dx <= 1; ++dx)
+        for (int dy = -1; dy <= 1; ++dy)
+        for (int dz = -1; dz <= 1; ++dz) {
+            auto it = weldBuckets.find({bx + dx, by + dy, bz + dz});
+            if (it == weldBuckets.end()) continue;
+            for (int32_t uid : it->second) {
+                if (exactVertEqual(uniqueSceneVid[uid], sceneVid)) {
+                    sceneToUid[sceneVid] = uid;
+                    return uid;
+                }
+            }
+        }
+        int32_t id = static_cast<int32_t>(uniqueSceneVid.size());
+        weldBuckets[{bx, by, bz}].push_back(id);
+        tGrid[{static_cast<int32_t>(std::floor(p.x * gridInv)),
+               static_cast<int32_t>(std::floor(p.y * gridInv)),
+               static_cast<int32_t>(std::floor(p.z * gridInv))}].push_back(id);
+        uniqueSceneVid.push_back(sceneVid);
+        uniquePos.push_back(p);
+        uniqueWorld.push_back({
+            p.x * scene.invScale + scene.center.x,
+            p.y * scene.invScale + scene.center.y,
+            p.z * scene.invScale + scene.center.z
+        });
+        sceneToUid[sceneVid] = id;
+        return id;
+    };
+
+    for (const auto& poly : solid.polys) {
+        for (int32_t vi : poly.verts) getUid(vi);
+    }
+
+    out.tris.clear();
+    out.tris.reserve(solid.polys.size() * 2);
+    if (outTriSrc) {
+        outTriSrc->clear();
+        outTriSrc->reserve(solid.polys.size() * 2);
+    }
+
+    auto emitTri = [&](int32_t a, int32_t b, int32_t c, uint8_t tag) {
+        Tri nt;
+        nt.init(uniqueWorld[a], uniqueWorld[b], uniqueWorld[c]);
+        if (!nt.degenerate) {
+            out.bounds.expand(nt.box);
+            out.tris.push_back(nt);
+            if (outTriSrc) outTriSrc->push_back(tag);
+        }
+    };
+
+    std::vector<int32_t> ring, ringEdgePlane;
+    std::vector<std::pair<double, int32_t>> splits;
+
+    for (const auto& poly : solid.polys) {
+        const size_t n = poly.verts.size();
+        if (n < 3) continue;
+        const ExactPlane& faceP = scene.planes[poly.plane_id];
+
+        ring.clear(); ringEdgePlane.clear();
+        for (size_t i = 0; i < n; ++i) {
+            size_t j = (i + 1) % n;
+            int32_t u = getUid(poly.verts[i]);
+            int32_t v = getUid(poly.verts[j]);
+            if (u == v) continue;
+            int32_t ep = poly.edge_planes[i];
+            const ExactPlane& edgeP = scene.planes[ep];
+
+            Vec3d pu = uniquePos[u], pv = uniquePos[v];
+            double dx = pv.x - pu.x, dy = pv.y - pu.y, dz = pv.z - pu.z;
+            double len2 = dx * dx + dy * dy + dz * dz;
+
+            int32_t gx0 = static_cast<int32_t>(std::floor((std::min(pu.x, pv.x) - 1.0) * gridInv));
+            int32_t gx1 = static_cast<int32_t>(std::floor((std::max(pu.x, pv.x) + 1.0) * gridInv));
+            int32_t gy0 = static_cast<int32_t>(std::floor((std::min(pu.y, pv.y) - 1.0) * gridInv));
+            int32_t gy1 = static_cast<int32_t>(std::floor((std::max(pu.y, pv.y) + 1.0) * gridInv));
+            int32_t gz0 = static_cast<int32_t>(std::floor((std::min(pu.z, pv.z) - 1.0) * gridInv));
+            int32_t gz1 = static_cast<int32_t>(std::floor((std::max(pu.z, pv.z) + 1.0) * gridInv));
+
+            double ax = std::fabs(dx), ay = std::fabs(dy), az = std::fabs(dz);
+            int domAxis = (ax >= ay && ax >= az) ? 0 : (ay >= az ? 1 : 2);
+            double uDom = (domAxis == 0) ? pu.x : (domAxis == 1 ? pu.y : pu.z);
+            double vDom = (domAxis == 0) ? pv.x : (domAxis == 1 ? pv.y : pv.z);
+            double loDom = std::min(uDom, vDom), hiDom = std::max(uDom, vDom);
+
+            splits.clear();
+            if (len2 > 0.0) {
+                for (int32_t gx = gx0; gx <= gx1; ++gx)
+                for (int32_t gy = gy0; gy <= gy1; ++gy)
+                for (int32_t gz = gz0; gz <= gz1; ++gz) {
+                    auto it = tGrid.find({gx, gy, gz});
+                    if (it == tGrid.end()) continue;
+                    for (int32_t w : it->second) {
+                        if (w == u || w == v) continue;
+                        Vec3d pw = uniquePos[w];
+                        double wDom = (domAxis == 0) ? pw.x : (domAxis == 1 ? pw.y : pw.z);
+                        if (wDom < loDom - 1e-6 || wDom > hiDom + 1e-6) continue;
+                        if (ExactVertex::side(faceP, scene.verts[uniqueSceneVid[w]]) == 0 &&
+                            ExactVertex::side(edgeP, scene.verts[uniqueSceneVid[w]]) == 0) {
+                            double t = ((pw.x - pu.x) * dx + (pw.y - pu.y) * dy + (pw.z - pu.z) * dz) / len2;
+                            if (t > 0.0 && t < 1.0) splits.push_back({t, w});
+                        }
+                    }
+                }
+            }
+            if (splits.size() > 1) std::sort(splits.begin(), splits.end());
+
+            ring.push_back(u);
+            ringEdgePlane.push_back(ep);
+            for (const auto& [t, w] : splits) {
+                ring.push_back(w);
+                ringEdgePlane.push_back(ep);
+            }
+        }
+
+        if (ring.size() < 3) continue;
+        if (ring.size() == 3) {
+            emitTri(ring[0], ring[1], ring[2], poly.srcTag);
+            continue;
+        }
+
+        int32_t chordId = -1;
+        while (ring.size() > 3) {
+            bool clipped = false;
+            size_t m = ring.size();
+            for (size_t i = 0; i < m; ++i) {
+                size_t prev = (i + m - 1) % m;
+                size_t next = (i + 1) % m;
+                if (ringEdgePlane[prev] == ringEdgePlane[i]) continue;
+                bool restCollinear = true;
+                int32_t refP = ringEdgePlane[next];
+                for (size_t k = 0; k < m; ++k) {
+                    if (k == prev || k == i) continue;
+                    if (ringEdgePlane[k] != refP) { restCollinear = false; break; }
+                }
+                if (restCollinear && refP >= 0) continue;
+
+                emitTri(ring[prev], ring[i], ring[next], poly.srcTag);
+                ringEdgePlane[prev] = chordId--;
+                ring.erase(ring.begin() + i);
+                ringEdgePlane.erase(ringEdgePlane.begin() + i);
+                clipped = true;
+                break;
+            }
+            if (!clipped) break;
+        }
+        if (ring.size() == 3) emitTri(ring[0], ring[1], ring[2], poly.srcTag);
+    }
+    out.isClosed = true;
+}
+
+static Mesh runExactBoolean(const Mesh& A, const Mesh& B, OpCode op,
+                            std::vector<uint8_t>* outTriSrc = nullptr) {
+    std::shared_ptr<ExactScene> scene;
+    ExactSolid solA, solB;
+
+    // Can we reuse A's cached ExactScene (zero re-quantization across unlimited chained cuts!)?
+    bool reuseA = false;
+    if (A.exactCache && A.exactCache->scene) {
+        const auto& sc = *A.exactCache->scene;
+        double maxAbs = std::max({
+            std::fabs(B.bounds.mn.x - sc.center.x), std::fabs(B.bounds.mx.x - sc.center.x),
+            std::fabs(B.bounds.mn.y - sc.center.y), std::fabs(B.bounds.mx.y - sc.center.y),
+            std::fabs(B.bounds.mn.z - sc.center.z), std::fabs(B.bounds.mx.z - sc.center.z)
+        }) * sc.scaleToInt;
+        if (maxAbs < double(Q_SAFE_MAX)) reuseA = true;
+    }
+
+    if (reuseA) {
+        scene = A.exactCache->scene;
+        solA = A.exactCache->solid;
+        for (auto& p : solA.polys) p.srcTag = 0;
+        solB = importMeshToScene(*scene, B, 1);
+    } else {
+        scene = std::make_shared<ExactScene>();
+        AABB uBox = A.bounds;
+        uBox.expand(B.bounds);
+        scene->center = {
+            (uBox.mn.x + uBox.mx.x) * 0.5,
+            (uBox.mn.y + uBox.mx.y) * 0.5,
+            (uBox.mn.z + uBox.mx.z) * 0.5
+        };
+        double halfExt = std::max({
+            uBox.mx.x - uBox.mn.x,
+            uBox.mx.y - uBox.mn.y,
+            uBox.mx.z - uBox.mn.z,
+            1e-6
+        }) * 0.5;
+        scene->scaleToInt = double(Q_LIMIT) / halfExt;
+        scene->invScale = halfExt / double(Q_LIMIT);
+
+        solA = importMeshToScene(*scene, A, 0);
+        solB = importMeshToScene(*scene, B, 1);
+    }
+
+    ExactBVH bvhA, bvhB;
+    bvhA.build(solA.polys);
+    bvhB.build(solB.polys);
+
+    std::vector<ConvexPoly> piecesA, piecesB;
+    piecesA.reserve(solA.polys.size() * 2);
+    piecesB.reserve(solB.polys.size() * 2);
+
+    splitAgainstOther(*scene, solA, solB, bvhB, piecesA);
+    splitAgainstOther(*scene, solB, solA, bvhA, piecesB);
+
+    ExactSolid result;
+    result.polys.reserve(piecesA.size() + piecesB.size());
+
+    for (auto& p : piecesA) {
+        int cls = (!p.box.overlaps(solB.box)) ? 1 : bvhB.classifyPoint(*scene, solB, polyCentroid(*scene, p), p.plane_id);
+        bool keep = false;
+        if (op == OP_SUBTRACT)       keep = (cls == 1 || cls == -2);
+        else if (op == OP_UNION)     keep = (cls == 1 || cls == 2);
+        else                         keep = (cls == -1 || cls == 2);
+        if (keep) {
+            p.srcTag = 0;
+            result.polys.push_back(std::move(p));
+        }
+    }
+    for (auto& p : piecesB) {
+        int cls = (!p.box.overlaps(solA.box)) ? 1 : bvhA.classifyPoint(*scene, solA, polyCentroid(*scene, p), p.plane_id);
+        bool keep = false;
+        bool flip = false;
+        if (op == OP_SUBTRACT)       { keep = (cls == -1); flip = true; }
+        else if (op == OP_UNION)     { keep = (cls == 1); }
+        else                         { keep = (cls == -1); }
+        if (keep) {
+            if (flip) flipPoly(*scene, p);
+            p.srcTag = 1;
+            result.polys.push_back(std::move(p));
+        }
+    }
+    for (const auto& p : result.polys) result.box.expand(p.box);
+
+    Mesh out;
+    tessellateToMesh(*scene, result, out, outTriSrc);
+    auto cache = std::make_shared<ExactCache>();
+    cache->scene = scene;
+    cache->solid = std::move(result);
+    out.exactCache = std::move(cache);
+    return out;
+}
+
+} // namespace exact_bvh
+
+// ============================================================================
 // Core Boolean Engine (Qorcut v2.0.0 — Cached MortonLBVH + Exact winding_z)
 // ============================================================================
 static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
                        const SolidAccel* cachedAccelA = nullptr,
                        const SolidAccel* cachedAccelB = nullptr,
                        std::vector<uint8_t>* outTriSrc = nullptr,
-                       bool allowJitter = true) {
+                       bool /*allowJitter*/ = true) {
     Mesh out;
     if (A.tris.empty()) return (op == OP_UNION) ? B : out;
     if (B.tris.empty()) return (op == OP_INTERSECT) ? out : A;
@@ -1932,6 +2933,11 @@ static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
         const double halfThick = std::max(eps * 30.0, std::min(scaleDiag * 0.0022, 0.005));
         Mesh bladeB = thickenOpenSheetToSolid(B, halfThick, eps);
         return runBoolean(A, bladeB, op, cachedAccelA, nullptr);
+    }
+
+    // Fast-path: Closed Solid x Closed Solid goes straight to v7.0.0 Exact i256 BVH-Scoped Kernel!
+    if (!A.isSheet && !B.isSheet) {
+        return exact_bvh::runExactBoolean(A, B, op, outTriSrc);
     }
 
     std::vector<int32_t> aActive, aUntouched;
@@ -2006,134 +3012,9 @@ static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
         return out;
     }
 
-    // Coplanar Tangency Guard: if any outer AABB face of B grazes A within 2e-5 (e.g. Cylinder r=0.8 in Box 1.6),
-    // apply an invisible 1.5e-4 micro-shift to B so grazing curved walls never tear coplanar flat walls.
-    if (allowJitter && A.isClosed && B.isClosed) {
-        const double ct = std::max(2e-5, scaleDiag * 1e-5);
-        bool grazing =
-            std::fabs(A.bounds.mn.x - B.bounds.mn.x) < ct || std::fabs(A.bounds.mx.x - B.bounds.mx.x) < ct ||
-            std::fabs(A.bounds.mn.y - B.bounds.mn.y) < ct || std::fabs(A.bounds.mx.y - B.bounds.mx.y) < ct ||
-            std::fabs(A.bounds.mn.z - B.bounds.mn.z) < ct || std::fabs(A.bounds.mx.z - B.bounds.mx.z) < ct;
-        if (grazing) {
-            const double j = std::max(1.5e-4, scaleDiag * 8e-5);
-            Mesh Bjit;
-            Bjit.isClosed = B.isClosed;
-            Bjit.tris.reserve(B.tris.size());
-            Vec3 shift{j * 1.13, j * 0.71, -j * 0.97};
-            for (const auto& t : B.tris) {
-                Tri nt;
-                nt.init(t.v[0] + shift, t.v[1] + shift, t.v[2] + shift);
-                if (!nt.degenerate) {
-                    Bjit.bounds.expand(nt.box);
-                    Bjit.tris.push_back(nt);
-                }
-            }
-            return runBoolean(A, Bjit, op, cachedAccelA, nullptr, outTriSrc, false);
-        }
-    }
-
-    // Case C: Closed Solid (A) x Closed Solid (B)
-    SolidAccel localAccelA;
-    const SolidAccel* pAccelA = cachedAccelA;
-    if (!pAccelA || pAccelA->empty()) {
-        localAccelA.build(A.tris);
-        pAccelA = &localAccelA;
-    }
-    const SolidAccel& accelA = *pAccelA;
-
-    out.tris.reserve(A.tris.size() + bActive.size() * 2);
-
-    if (outTriSrc) {
-        outTriSrc->clear();
-        outTriSrc->reserve(A.tris.size() + bActive.size() * 2);
-    }
-
-    auto emitOut = [&](const Tri& t, uint8_t srcTag) {
-        out.tris.push_back(t);
-        if (outTriSrc) outTriSrc->push_back(srcTag);
-    };
-
-    auto keepAClass = [&](const Tri& st, PointClass cls) {
-        if (op == OP_SUBTRACT) {
-            if (cls == CLS_OUTSIDE || cls == CLS_COPLANAR_OPP) emitOut(st, 0);
-        } else if (op == OP_UNION) {
-            if (cls == CLS_OUTSIDE || cls == CLS_COPLANAR_SAME) emitOut(st, 0);
-        } else {
-            if (cls == CLS_INSIDE || cls == CLS_COPLANAR_SAME) emitOut(st, 0);
-        }
-    };
-
-    auto keepBClass = [&](const Tri& st, PointClass cls) {
-        if (op == OP_SUBTRACT) {
-            if (cls == CLS_INSIDE) emitOut(flipTri(st), 1);
-        } else if (op == OP_UNION) {
-            if (cls == CLS_OUTSIDE) emitOut(st, 1);
-        } else {
-            if (cls == CLS_INSIDE) emitOut(st, 1);
-        }
-    };
-
-    // 1. Untouched A triangles — O(1) outside!
-    for (int32_t ai : aUntouched) {
-        const Tri& t = A.tris[ai];
-        PointClass cls = !B.bounds.contains(t.incenter())
-            ? CLS_OUTSIDE
-            : classifyTriAgainstSolid(t, B, accelB, eps);
-        keepAClass(t, cls);
-    }
-
-    // 2. Active A: unsplit (Zero-Malloc Flood-Fill!) vs split (PSLG!)
-    std::vector<int32_t> aUnsplit;
-    std::vector<Tri> splitBuf;
-    aUnsplit.reserve(aActive.size());
-    for (size_t ak = 0; ak < aActive.size(); ++ak) {
-        if (segsForA[ak].empty()) {
-            aUnsplit.push_back(aActive[ak]);
-        } else {
-            splitBuf.clear();
-            splitTrianglePSLG(A.tris[aActive[ak]], segsForA[ak], eps, splitBuf);
-            for (const auto& st : splitBuf) {
-                keepAClass(st, classifyTriAgainstSolid(st, B, accelB, eps));
-            }
-        }
-    }
-    std::vector<PointClass> patchCls;
-    classifyUnsplitPatches(A.tris, aUnsplit, eps, [&](const Tri& t) {
-        return classifyTriAgainstSolid(t, B, accelB, eps);
-    }, patchCls);
-    for (size_t i = 0; i < aUnsplit.size(); ++i) keepAClass(A.tris[aUnsplit[i]], patchCls[i]);
-
-    // 3. Untouched B triangles
-    for (int32_t bi : bUntouched) {
-        const Tri& t = B.tris[bi];
-        PointClass cls = !A.bounds.contains(t.incenter())
-            ? CLS_OUTSIDE
-            : classifyTriAgainstSolid(t, A, accelA, eps);
-        keepBClass(t, cls);
-    }
-
-    // 4. Active B: unsplit (Zero-Malloc Flood-Fill!) vs split (PSLG!)
-    std::vector<int32_t> bUnsplit;
-    bUnsplit.reserve(bActive.size());
-    for (size_t bk = 0; bk < bActive.size(); ++bk) {
-        if (segsForB[bk].empty()) {
-            bUnsplit.push_back(bActive[bk]);
-        } else {
-            splitBuf.clear();
-            splitTrianglePSLG(B.tris[bActive[bk]], segsForB[bk], eps, splitBuf);
-            for (const auto& st : splitBuf) {
-                keepBClass(st, classifyTriAgainstSolid(st, A, accelA, eps));
-            }
-        }
-    }
-    classifyUnsplitPatches(B.tris, bUnsplit, eps, [&](const Tri& t) {
-        return classifyTriAgainstSolid(t, A, accelA, eps);
-    }, patchCls);
-    for (size_t i = 0; i < bUnsplit.size(); ++i) keepBClass(B.tris[bUnsplit[i]], patchCls[i]);
-
-    for (const auto& t : out.tris) out.bounds.expand(t.box);
-    out.isClosed = true;
-    return out;
+    // Case C: Closed Solid (A) x Closed Solid (B) — Qorcut v7.0.0 Exact i256 BVH-Scoped Kernel!
+    // Zero floating-point eps in topology, zero coplanar jitter hacks, zero T-junctions.
+    return exact_bvh::runExactBoolean(A, B, op, outTriSrc);
 }
 
 // ============================================================================
@@ -2142,214 +3023,14 @@ static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
 static Mesh runMultiCutSinglePass(const Mesh& A, std::vector<Mesh>& cutters,
                                   const SolidAccel* cachedAccelA = nullptr) {
     if (A.tris.empty() || cutters.empty()) return A;
-    if (!A.isClosed || cutters.size() == 1) {
-        Mesh cur = A;
-        const SolidAccel* pA = cachedAccelA;
-        for (const auto& c : cutters) {
-            if (!cur.tris.empty() && !c.tris.empty()) {
-                cur = runBoolean(cur, c, OP_SUBTRACT, pA, nullptr);
-                pA = nullptr;
-            }
-        }
-        return cur;
+    Mesh cur = A;
+    for (size_t i = 0; i < cutters.size(); ++i) {
+        if (cutters[i].tris.empty()) continue;
+        if (!cur.bounds.overlaps(cutters[i].bounds)) continue;
+        cur = runBoolean(cur, cutters[i], OP_SUBTRACT, (i == 0 ? cachedAccelA : nullptr), nullptr);
+        if (cur.tris.empty()) break;
     }
-
-    double scaleDiag = A.bounds.diag();
-    for (const auto& c : cutters) scaleDiag = std::max(scaleDiag, c.bounds.diag());
-    const double eps = std::min(1e-5, std::max(1e-8, scaleDiag * 1e-6));
-    const double halfThick = std::max(eps * 30.0, std::min(scaleDiag * 0.0022, 0.005));
-
-    std::vector<Mesh> activeCutters;
-    activeCutters.reserve(cutters.size());
-    AABB unionCutterBox;
-    for (auto& c : cutters) {
-        if (c.tris.empty()) continue;
-        AABB ov = AABB::intersect(A.bounds, c.bounds);
-        ov.pad(eps * 4.0);
-        if (!ov.valid()) continue;
-        if (!c.isClosed) activeCutters.push_back(thickenOpenSheetToSolid(c, halfThick, eps));
-        else activeCutters.push_back(std::move(c));
-        unionCutterBox.expand(activeCutters.back().bounds);
-    }
-
-    const size_t K = activeCutters.size();
-    if (K == 0) return A;
-    if (K == 1) return runBoolean(A, activeCutters[0], OP_SUBTRACT, cachedAccelA, nullptr);
-
-    SolidAccel localAccelA;
-    const SolidAccel* pAccelA = cachedAccelA;
-    if (!pAccelA || pAccelA->empty()) {
-        localAccelA.build(A.tris);
-        pAccelA = &localAccelA;
-    }
-    const SolidAccel& accelA = *pAccelA;
-
-    std::vector<SolidAccel> accelC(K);
-    std::vector<AABB> padCBox(K);
-    for (size_t k = 0; k < K; ++k) {
-        accelC[k].build(activeCutters[k].tris);
-        padCBox[k] = activeCutters[k].bounds;
-        padCBox[k].pad(eps * 4.0);
-    }
-
-    std::vector<std::vector<size_t>> siblings(K);
-    for (size_t i = 0; i < K; ++i) {
-        for (size_t j = i + 1; j < K; ++j) {
-            if (padCBox[i].overlaps(padCBox[j])) {
-                siblings[i].push_back(j);
-                siblings[j].push_back(i);
-            }
-        }
-    }
-
-    std::vector<int32_t> aActive;
-    Mesh out;
-    out.tris.reserve(A.tris.size() * 2);
-
-    AABB padUnion = unionCutterBox;
-    padUnion.pad(eps * 4.0);
-
-    for (int32_t i = 0; i < (int32_t)A.tris.size(); ++i) {
-        const Tri& ta = A.tris[i];
-        if (!ta.box.overlaps(padUnion)) {
-            out.tris.push_back(ta);
-            continue;
-        }
-        bool overlapsAny = false;
-        for (size_t k = 0; k < K; ++k) {
-            if (ta.box.overlaps(padCBox[k])) { overlapsAny = true; break; }
-        }
-        if (overlapsAny) aActive.push_back(i);
-        else out.tris.push_back(ta);
-    }
-
-    std::vector<std::vector<CutSeg>> segsForA(aActive.size());
-    std::vector<std::vector<std::vector<CutSeg>>> segsForC(K);
-    std::vector<std::vector<int32_t>> cActive(K);
-    std::vector<std::vector<int32_t>> cLocalSlot(K);
-
-    AABB padABox = A.bounds;
-    padABox.pad(eps * 4.0);
-    for (size_t k = 0; k < K; ++k) {
-        const auto& C = activeCutters[k];
-        cLocalSlot[k].assign(C.tris.size(), -1);
-        for (int32_t ci = 0; ci < (int32_t)C.tris.size(); ++ci) {
-            if (C.tris[ci].box.overlaps(padABox)) {
-                cLocalSlot[k][ci] = (int32_t)cActive[k].size();
-                cActive[k].push_back(ci);
-            }
-        }
-        segsForC[k].resize(cActive[k].size());
-    }
-
-    for (size_t ak = 0; ak < aActive.size(); ++ak) {
-        const Tri& ta = A.tris[aActive[ak]];
-        for (size_t k = 0; k < K; ++k) {
-            if (!ta.box.overlaps(padCBox[k])) continue;
-            const auto& C = activeCutters[k];
-            accelC[k].queryBox(ta.box, [&](int32_t ci) {
-                int32_t slot = cLocalSlot[k][ci];
-                if (slot < 0) return;
-                Vec3 s0, s1;
-                if (triTriIntersectSegment(ta, C.tris[ci], s0, s1, eps)) {
-                    segsForA[ak].push_back({s0, s1});
-                    segsForC[k][slot].push_back({s0, s1});
-                }
-            });
-        }
-    }
-
-    for (size_t i = 0; i < K; ++i) {
-        const auto& Ci = activeCutters[i];
-        for (size_t j : siblings[i]) {
-            if (j <= i) continue;
-            const auto& Cj = activeCutters[j];
-            for (size_t si = 0; si < cActive[i].size(); ++si) {
-                const Tri& ti = Ci.tris[cActive[i][si]];
-                if (!ti.box.overlaps(padCBox[j])) continue;
-                accelC[j].queryBox(ti.box, [&](int32_t cj) {
-                    int32_t sj = cLocalSlot[j][cj];
-                    if (sj < 0) return;
-                    Vec3 s0, s1;
-                    if (triTriIntersectSegment(ti, Cj.tris[cj], s0, s1, eps)) {
-                        segsForC[i][si].push_back({s0, s1});
-                        segsForC[j][sj].push_back({s0, s1});
-                    }
-                });
-            }
-        }
-    }
-
-    auto isOutsideAllCutters = [&](const Tri& st) -> bool {
-        const Vec3 p = st.incenter();
-        for (size_t k = 0; k < K; ++k) {
-            if (!padCBox[k].contains(p)) continue;
-            PointClass cls = classifyTriAgainstSolid(st, activeCutters[k], accelC[k], eps);
-            if (cls == CLS_INSIDE || cls == CLS_COPLANAR_SAME) return false;
-        }
-        return true;
-    };
-
-    std::vector<int32_t> aUnsplit;
-    std::vector<Tri> splitBuf;
-    aUnsplit.reserve(aActive.size());
-    for (size_t ak = 0; ak < aActive.size(); ++ak) {
-        if (segsForA[ak].empty()) {
-            aUnsplit.push_back(aActive[ak]);
-        } else {
-            splitBuf.clear();
-            splitTrianglePSLG(A.tris[aActive[ak]], segsForA[ak], eps, splitBuf);
-            for (const auto& st : splitBuf) {
-                if (isOutsideAllCutters(st)) out.tris.push_back(st);
-            }
-        }
-    }
-    std::vector<PointClass> patchCls;
-    classifyUnsplitPatches(A.tris, aUnsplit, eps, [&](const Tri& t) {
-        return isOutsideAllCutters(t) ? CLS_OUTSIDE : CLS_INSIDE;
-    }, patchCls);
-    for (size_t i = 0; i < aUnsplit.size(); ++i) {
-        if (patchCls[i] == CLS_OUTSIDE) out.tris.push_back(A.tris[aUnsplit[i]]);
-    }
-
-    for (size_t k = 0; k < K; ++k) {
-        const auto& C = activeCutters[k];
-        auto keepCutterTri = [&](const Tri& st) -> bool {
-            if (classifyTriAgainstSolid(st, A, accelA, eps) != CLS_INSIDE) return false;
-            const Vec3 p = st.incenter();
-            for (size_t j : siblings[k]) {
-                if (!padCBox[j].contains(p)) continue;
-                PointClass cls = classifyTriAgainstSolid(st, activeCutters[j], accelC[j], eps);
-                if (cls == CLS_INSIDE || cls == CLS_COPLANAR_OPP) return false;
-                if (cls == CLS_COPLANAR_SAME && j < k) return false;
-            }
-            return true;
-        };
-
-        std::vector<int32_t> cUnsplit;
-        cUnsplit.reserve(cActive[k].size());
-        for (size_t sk = 0; sk < cActive[k].size(); ++sk) {
-            if (segsForC[k][sk].empty()) {
-                cUnsplit.push_back(cActive[k][sk]);
-            } else {
-                splitBuf.clear();
-                splitTrianglePSLG(C.tris[cActive[k][sk]], segsForC[k][sk], eps, splitBuf);
-                for (const auto& st : splitBuf) {
-                    if (keepCutterTri(st)) out.tris.push_back(flipTri(st));
-                }
-            }
-        }
-        classifyUnsplitPatches(C.tris, cUnsplit, eps, [&](const Tri& t) {
-            return keepCutterTri(t) ? CLS_INSIDE : CLS_OUTSIDE;
-        }, patchCls);
-        for (size_t i = 0; i < cUnsplit.size(); ++i) {
-            if (patchCls[i] == CLS_INSIDE) out.tris.push_back(flipTri(C.tris[cUnsplit[i]]));
-        }
-    }
-
-    for (const auto& t : out.tris) out.bounds.expand(t.box);
-    out.isClosed = true;
-    return out;
+    return cur;
 }
 
 // ============================================================================
