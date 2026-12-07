@@ -43,7 +43,7 @@
 
 namespace qorcut {
 
-static constexpr int32_t kVersion = 70000; // v7.0.0 (Bounded-Integer i256 Plane-Tracked BVH-Scoped Exact Boolean Kernel)
+static constexpr int32_t kVersion = 70100; // v7.0.0 (Bounded-Integer i256 Plane-Tracked BVH-Scoped Exact Boolean Kernel)
 static constexpr double kPi = 3.14159265358979323846;
 
 struct Vec2 {
@@ -477,12 +477,8 @@ static Mesh loadMeshFromFloatPtr(const float* data, int32_t triCount) {
     Mesh m;
     if (!data || triCount <= 0) {
         m.isClosed = false;
-        if (!m.isClosed && !m.tris.empty()) {
-        Vec3 ext = m.bounds.mx - m.bounds.mn;
-        double minExt = std::min(ext.x, std::min(ext.y, ext.z));
-        m.isSheet = (minExt <= m.bounds.diag() * 1e-4);
-    }
-    return m;
+        m.isSheet = false;
+        return m;
     }
     m.tris.reserve((size_t)triCount);
     for (int32_t i = 0; i < triCount; ++i) {
@@ -495,6 +491,8 @@ static Mesh loadMeshFromFloatPtr(const float* data, int32_t triCount) {
         }
     }
     m.isClosed = classifyClosedManifoldFast(m.tris, m.bounds);
+    // Any non-closed uploaded surface (Plane Sheet, Circle Disc, tilted sheet at ANY rotation) is an open sheet!
+    m.isSheet = (!m.isClosed && !m.tris.empty());
     return m;
 }
 
@@ -2930,7 +2928,7 @@ static Mesh runBoolean(const Mesh& A, const Mesh& B, OpCode op,
     }
 
     if (!A.isSheet && B.isSheet) {
-        const double halfThick = std::max(eps * 30.0, std::min(scaleDiag * 0.0022, 0.005));
+        const double halfThick = std::max(eps * 40.0, std::min(scaleDiag * 0.003, 0.008));
         Mesh bladeB = thickenOpenSheetToSolid(B, halfThick, eps);
         return runBoolean(A, bladeB, op, cachedAccelA, nullptr);
     }
@@ -3827,7 +3825,7 @@ struct MeshSlot {
         return flatCache.empty() ? nullptr : flatCache.data();
     }
 
-    const float* getNormalsPtr(float cosThresh = 0.82f) {
+    const float* getNormalsPtr(float cosThresh = 0.9063f) {
         if (normalValid && std::fabs(normalCosThresh - cosThresh) < 1e-4f) {
             return normalCache.empty() ? nullptr : normalCache.data();
         }
@@ -3839,72 +3837,133 @@ struct MeshSlot {
             return nullptr;
         }
 
-        // Compute per-face unit normals AND face-area^2 weights (CAD Face-Weighted Normals!)
-        // Large flat faces keep 100% flat perpendicular normals; smooth curvature stays strictly inside fillet strips!
+        // Thürrner-Wüthrich Angle-Weighted Crease-Angle Normals with 27-Cell Spatial Welding
+        // - Invariant to diagonal triangulation & boolean sliver clipping (eliminates diagonal shading bands)
+        // - 27-neighbor spatial lookup + exact Euclidean distance check (eliminates hash-boundary seams)
+        const double diag = std::max(1e-4, mesh.bounds.diag());
+        const double weldEps = std::max(1e-5, diag * 2.5e-4);
+        const double weldEpsSq = weldEps * weldEps;
+        const double invCell = 1.0 / (weldEps * 2.0);
+
         std::vector<float> fn(tc * 3);
-        std::vector<float> fw(tc);
-        struct VRef {
+        std::vector<float> angW(tc * 3);
+
+        struct CellRef {
             uint64_t key;
             uint32_t triIdx;
             uint32_t corner;
         };
-        std::vector<VRef> refs;
-        refs.resize(tc * 3);
+        std::vector<CellRef> refs(tc * 3);
 
-        auto hashPos = [](const Vec3& p) -> uint64_t {
-            uint64_t ix = (uint64_t)(int64_t)std::llround(p.x * 1e4) & 0x1FFFFFULL;
-            uint64_t iy = (uint64_t)(int64_t)std::llround(p.y * 1e4) & 0x1FFFFFULL;
-            uint64_t iz = (uint64_t)(int64_t)std::llround(p.z * 1e4) & 0x1FFFFFULL;
-            return (ix << 42) | (iy << 21) | iz;
+        auto packCell = [](int64_t ix, int64_t iy, int64_t iz) -> uint64_t {
+            uint64_t ux = (uint64_t)(ix + (1LL << 20)) & 0x1FFFFFULL;
+            uint64_t uy = (uint64_t)(iy + (1LL << 20)) & 0x1FFFFFULL;
+            uint64_t uz = (uint64_t)(iz + (1LL << 20)) & 0x1FFFFFULL;
+            return (ux << 42) | (uy << 21) | uz;
         };
 
         for (size_t t = 0; t < tc; ++t) {
             const Tri& tr = mesh.tris[t];
-            Vec3 n = cross(tr.v[1] - tr.v[0], tr.v[2] - tr.v[0]);
+            Vec3 e01 = tr.v[1] - tr.v[0];
+            Vec3 e02 = tr.v[2] - tr.v[0];
+            Vec3 n = cross(e01, e02);
             double l = std::sqrt(dot(n, n));
             float nx = 0.0f, ny = 1.0f, nz = 0.0f;
             if (l > 1e-12) { nx = (float)(n.x / l); ny = (float)(n.y / l); nz = (float)(n.z / l); }
             fn[t * 3 + 0] = nx; fn[t * 3 + 1] = ny; fn[t * 3 + 2] = nz;
-            // Area^2 weight with tiny floor so degenerate slivers never hijack normals
-            double area = 0.5 * l;
-            fw[t] = (float)std::max(1e-12, area * area);
+
+            // Compute interior angle at each corner c in [0, 2]
             for (uint32_t c = 0; c < 3; ++c) {
-                refs[t * 3 + c] = {hashPos(tr.v[c]), (uint32_t)t, c};
+                const Vec3& p = tr.v[c];
+                Vec3 u = tr.v[(c + 1) % 3] - p;
+                Vec3 v = tr.v[(c + 2) % 3] - p;
+                double lu = std::sqrt(dot(u, u));
+                double lv = std::sqrt(dot(v, v));
+                double ang = 1e-4;
+                if (lu > 1e-12 && lv > 1e-12) {
+                    double cs = std::max(-1.0, std::min(1.0, dot(u, v) / (lu * lv)));
+                    ang = std::max(1e-4, std::acos(cs));
+                }
+                angW[t * 3 + c] = (float)ang;
+
+                int64_t ix = (int64_t)std::floor(p.x * invCell);
+                int64_t iy = (int64_t)std::floor(p.y * invCell);
+                int64_t iz = (int64_t)std::floor(p.z * invCell);
+                refs[t * 3 + c] = {packCell(ix, iy, iz), (uint32_t)t, c};
             }
         }
 
-        // Flat sort by spatial key — ZERO per-vertex heap allocations!
-        std::sort(refs.begin(), refs.end(), [](const VRef& a, const VRef& b) {
+        std::sort(refs.begin(), refs.end(), [](const CellRef& a, const CellRef& b) {
             return a.key < b.key;
         });
 
-        size_t i = 0;
-        const size_t nRefs = refs.size();
-        while (i < nRefs) {
+        // Build compact range index for binary-search 27-cell neighborhood lookup
+        struct CellRange { uint64_t key; uint32_t start; uint32_t end; };
+        std::vector<CellRange> ranges;
+        ranges.reserve(tc);
+        for (size_t i = 0; i < refs.size(); ) {
             size_t j = i + 1;
             const uint64_t k = refs[i].key;
-            while (j < nRefs && refs[j].key == k) ++j;
-            for (size_t a = i; a < j; ++a) {
-                const uint32_t ta = refs[a].triIdx;
-                const float fnx = fn[ta * 3 + 0], fny = fn[ta * 3 + 1], fnz = fn[ta * 3 + 2];
+            while (j < refs.size() && refs[j].key == k) ++j;
+            ranges.push_back({k, (uint32_t)i, (uint32_t)j});
+            i = j;
+        }
+
+        auto findRange = [&](uint64_t k) -> const CellRange* {
+            size_t lo = 0, hi = ranges.size();
+            while (lo < hi) {
+                size_t mid = (lo + hi) >> 1;
+                if (ranges[mid].key < k) lo = mid + 1;
+                else hi = mid;
+            }
+            return (lo < ranges.size() && ranges[lo].key == k) ? &ranges[lo] : nullptr;
+        };
+
+        for (size_t t = 0; t < tc; ++t) {
+            const Tri& tr = mesh.tris[t];
+            const float fnx = fn[t * 3 + 0], fny = fn[t * 3 + 1], fnz = fn[t * 3 + 2];
+
+            for (uint32_t c = 0; c < 3; ++c) {
+                const Vec3& p = tr.v[c];
+                int64_t bx = (int64_t)std::floor(p.x * invCell);
+                int64_t by = (int64_t)std::floor(p.y * invCell);
+                int64_t bz = (int64_t)std::floor(p.z * invCell);
+
                 double sx = 0.0, sy = 0.0, sz = 0.0;
-                for (size_t b = i; b < j; ++b) {
-                    const uint32_t tb = refs[b].triIdx;
-                    const float onx = fn[tb * 3 + 0], ony = fn[tb * 3 + 1], onz = fn[tb * 3 + 2];
-                    if (fnx * onx + fny * ony + fnz * onz >= cosThresh) {
-                        double w = (double)fw[tb];
-                        sx += (double)onx * w;
-                        sy += (double)ony * w;
-                        sz += (double)onz * w;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dz = -1; dz <= 1; ++dz) {
+                            const CellRange* rng = findRange(packCell(bx + dx, by + dy, bz + dz));
+                            if (!rng) continue;
+                            for (uint32_t r = rng->start; r < rng->end; ++r) {
+                                const uint32_t tb = refs[r].triIdx;
+                                const uint32_t cb = refs[r].corner;
+                                const Vec3& q = mesh.tris[tb].v[cb];
+                                Vec3 diff = q - p;
+                                if (dot(diff, diff) > weldEpsSq) continue;
+                                const float nbx = fn[tb * 3 + 0], nby = fn[tb * 3 + 1], nbz = fn[tb * 3 + 2];
+                                const float dp = fnx * nbx + fny * nby + fnz * nbz;
+                                if (dp >= cosThresh) {
+                                    const double w = (double)angW[tb * 3 + cb];
+                                    sx += (double)nbx * w;
+                                    sy += (double)nby * w;
+                                    sz += (double)nbz * w;
+                                }
+                            }
+                        }
                     }
                 }
-                double l = std::sqrt(sx * sx + sy * sy + sz * sz);
-                float rx = fnx, ry = fny, rz = fnz;
-                if (l > 1e-15) { rx = (float)(sx / l); ry = (float)(sy / l); rz = (float)(sz / l); }
-                float* dst = normalCache.data() + ((size_t)ta * 9 + (size_t)refs[a].corner * 3);
-                dst[0] = rx; dst[1] = ry; dst[2] = rz;
+
+                const double sl = std::sqrt(sx * sx + sy * sy + sz * sz);
+                float* dst = &normalCache[t * 9 + c * 3];
+                if (sl > 1e-12) {
+                    dst[0] = (float)(sx / sl);
+                    dst[1] = (float)(sy / sl);
+                    dst[2] = (float)(sz / sl);
+                } else {
+                    dst[0] = fnx; dst[1] = fny; dst[2] = fnz;
+                }
             }
-            i = j;
         }
 
         normalValid = true;
