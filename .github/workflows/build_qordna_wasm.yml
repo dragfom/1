@@ -1,0 +1,63 @@
+name: Build QorDNA v1.0.0 WASM (All 4 Steps)
+
+on:
+  push:
+    paths:
+      - 'qordna_step1_core.cpp'
+      - 'qordna_step2_geom.cpp'
+      - 'qordna_step3_csg_mat.cpp'
+      - 'qordna_step4_human_anim.cpp'
+      - '.github/workflows/build_qordna_wasm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-qordna-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Compile Available QorDNA v1.0.0 C++20 Modules to WASM (SIMD128)
+        run: |
+          set -e
+          COMMON_FLAGS="-std=c++20 -O3 -msimd128 -fno-exceptions -sMODULARIZE=1 -sEXPORT_ES6=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=67108864 -sEXPORTED_FUNCTIONS=_malloc,_free -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPU32,HEAPF32"
+
+          if [ -f "qordna_step1_core.cpp" ]; then
+            echo ">>> Compiling Step 1 -> qordna_core.js / qordna_core.wasm"
+            em++ $COMMON_FLAGS qordna_step1_core.cpp -o qordna_core.js -sEXPORT_NAME="createQorDNAWasm"
+          fi
+
+          if [ -f "qordna_step2_geom.cpp" ]; then
+            echo ">>> Compiling Step 2 -> qordna_step2.js / qordna_step2.wasm"
+            em++ $COMMON_FLAGS qordna_step2_geom.cpp -o qordna_step2.js -sEXPORT_NAME="createQorDNAStep2"
+          fi
+
+          if [ -f "qordna_step3_csg_mat.cpp" ]; then
+            echo ">>> Compiling Step 3 -> qordna_step3.js / qordna_step3.wasm"
+            em++ $COMMON_FLAGS qordna_step3_csg_mat.cpp -o qordna_step3.js -sEXPORT_NAME="createQorDNAStep3"
+          fi
+
+          if [ -f "qordna_step4_human_anim.cpp" ]; then
+            echo ">>> Compiling Step 4 -> qordna_step4.js / qordna_step4.wasm"
+            em++ $COMMON_FLAGS qordna_step4_human_anim.cpp -o qordna_step4.js -sEXPORT_NAME="createQorDNAStep4"
+          fi
+
+          ls -lh qordna_*.js qordna_*.wasm 2>/dev/null || true
+
+      - name: Auto-Commit Compiled WASM Files Back to Repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          for f in qordna_core.js qordna_core.wasm qordna_step2.js qordna_step2.wasm qordna_step3.js qordna_step3.wasm qordna_step4.js qordna_step4.wasm; do
+            [ -f "$f" ] && git add "$f"
+          done
+          git diff --staged --quiet || git commit -m "Build: Auto-compiled QorDNA v1.0.0 WASM [skip ci]"
+          git push
