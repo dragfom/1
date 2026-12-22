@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<meta name="theme-color" content="#090b10" />
+<title>AXIOM — 3D Studio</title>
+<style>
+:root{--bg:#090b10;--panel:#10141d;--panel2:#141a25;--line:#222b3a;--muted:#8490a3;--text:#edf2fa;--accent:#8b7bff;--accent2:#6f61e8;--green:#4bd5ad;--danger:#f07783;--radius:13px;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color-scheme:dark}
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;background:var(--bg);color:var(--text);overflow:hidden}button,input{font:inherit}button{color:inherit;cursor:pointer;border:1px solid var(--line);background:#171d29;border-radius:9px;transition:background .16s,border-color .16s,transform .16s}button:hover{background:#20293a;border-color:#39465c}button:active{transform:translateY(1px)}button:disabled{opacity:.4;cursor:not-allowed}
+#app{height:100dvh;display:flex;flex-direction:column;min-height:0}.topbar{height:62px;flex:none;display:flex;align-items:center;gap:14px;padding:0 16px;border-bottom:1px solid var(--line);background:#0d1119;z-index:5}.brand{display:flex;align-items:center;gap:10px;min-width:190px}.logo{height:31px;width:31px;border-radius:10px;display:grid;place-items:center;background:linear-gradient(145deg,#a99fff,#6557d9);font-weight:900;color:#fff;box-shadow:0 5px 20px #7669ff30}.brand-name{font-size:14px;font-weight:800;letter-spacing:1.7px}.brand-sub{color:var(--muted);font-size:10px;letter-spacing:1.4px;margin-top:1px}.top-actions{display:flex;align-items:center;gap:8px;flex:1}.top-actions .spacer{flex:1}.btn{height:36px;padding:0 12px;font-size:12px;font-weight:650;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap}.btn.primary{background:var(--accent2);border-color:#8e82ff;color:white}.btn.primary:hover{background:#8174fa}.btn.ghost{background:transparent}.btn.danger{color:#ff9ba4}.btn.icon{width:36px;padding:0;font-size:16px}.file-note{font-size:10px;color:#718097;white-space:nowrap}
+.workspace{min-height:0;flex:1;display:grid;grid-template-columns:248px minmax(0,1fr) 270px;gap:0}.panel{min-width:0;background:var(--panel);display:flex;flex-direction:column;min-height:0}.left{border-right:1px solid var(--line)}.right{border-left:1px solid var(--line)}.panel-head{height:53px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 15px;border-bottom:1px solid var(--line)}.panel-title{font-size:11px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase}.subtle{font-size:11px;color:var(--muted)}.scroll{overflow:auto;min-height:0;scrollbar-width:thin;scrollbar-color:#303a4b transparent}.section{padding:14px 13px;border-bottom:1px solid var(--line)}.section-title{font-size:10px;font-weight:800;color:#9ba8bc;letter-spacing:1.1px;text-transform:uppercase;margin:0 0 11px}.search{height:34px;width:100%;border-radius:8px;border:1px solid var(--line);background:#0b0f16;color:var(--text);padding:0 10px;outline:none;font-size:12px}.search:focus,.field input:focus{border-color:var(--accent)}.object-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.object-card{height:65px;padding:8px 9px;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;text-align:left;background:#141a25;border:1px solid #242e3f;border-radius:10px;min-width:0}.object-card:hover{border-color:#7569ed;background:#1a2030}.object-card .emoji{font-size:18px;line-height:18px}.object-card .obj-name{font-size:10px;color:#c6cedb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%}.axiom-card{padding:11px;background:#111925;border:1px solid #263349;border-radius:11px}.axiom-card strong{font-size:11px;display:block;margin-bottom:5px}.axiom-card p{font-size:10px;line-height:1.5;color:var(--muted);margin:0}.axiom-tag{font-size:9px;color:#8d9bb0;letter-spacing:.7px;margin-top:8px}
+.center{min-width:0;min-height:0;display:flex;flex-direction:column;position:relative;background:#090c12}.viewport-toolbar{height:49px;flex:none;border-bottom:1px solid #1c2431;display:flex;align-items:center;gap:7px;padding:0 12px;background:#0c1018}.tool-group{display:flex;gap:4px;padding:3px;border-radius:10px;background:#141a25;border:1px solid #252f3f}.tool-btn{height:30px;width:34px;border:0;background:transparent;font-size:14px;color:#9ba8bc;border-radius:7px}.tool-btn.active{background:#685ce0;color:white}.view-label{font-size:10px;letter-spacing:1px;color:#77849a;margin-left:auto}.view-wrap{position:relative;flex:1;min-height:0;overflow:hidden}#viewport{width:100%;height:100%;display:block;touch-action:none;outline:none}.overlay{position:absolute;pointer-events:none;z-index:2}.view-hint{left:14px;top:13px;font-size:10px;color:#8390a4;background:#111722bb;border:1px solid #293447;padding:7px 9px;border-radius:8px;backdrop-filter:blur(8px)}.view-stats{right:14px;top:13px;display:flex;gap:7px}.stat-pill{background:#111722cc;border:1px solid #293447;padding:6px 9px;border-radius:8px;font-size:10px;color:#9aa8bc}.empty-state{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}.empty-inner{text-align:center;max-width:290px;padding:26px}.empty-icon{width:62px;height:62px;display:grid;place-items:center;margin:0 auto 13px;border-radius:19px;background:#171b2b;border:1px solid #38355f;font-size:27px}.empty-inner h2{font-size:17px;margin:0 0 7px}.empty-inner p{color:#8793a6;font-size:11px;line-height:1.6;margin:0}.empty-keys{margin-top:13px;color:#6f7c91;font-size:10px}.bottom-bar{height:33px;flex:none;border-top:1px solid #1c2431;background:#0d1119;display:flex;align-items:center;justify-content:space-between;padding:0 13px;font-size:10px;color:#76849a}.status-left,.status-right{display:flex;gap:14px;align-items:center}.dot{width:6px;height:6px;border-radius:50%;background:var(--green);display:inline-block;margin-right:5px}.right .scroll{padding-bottom:12px}.outliner{padding:8px}.outliner-item{height:34px;display:flex;align-items:center;gap:8px;padding:0 9px;border-radius:8px;font-size:11px;color:#bfc8d6;cursor:pointer}.outliner-item:hover{background:#1a2130}.outliner-item.selected{background:#282447;color:#fff;box-shadow:inset 2px 0 #8b7bff}.outliner-item .tree-icon{width:18px;text-align:center;color:#8e9aaf}.outliner-item .tree-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.outliner-item .tree-vis{opacity:.55;font-size:10px}.empty-list{color:#6f7c90;font-size:10px;padding:15px 9px}.inspector{padding:13px}.field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}.field label{font-size:10px;color:#8996a9}.field input{height:33px;background:#0b1018;border:1px solid #2a3445;border-radius:8px;color:#edf2fa;padding:0 9px;outline:none;width:100%;font-size:11px}.field-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}.field-row .field{min-width:0}.field-row .field input{padding:0 6px}.group-label{font-size:10px;font-weight:750;color:#b7c1d0;margin:14px 0 9px}.inspector-actions{display:flex;gap:7px;margin:9px 0 14px}.inspector-actions button{flex:1;height:31px;font-size:10px}.color-row{display:flex;align-items:center;gap:9px}.color-row input{width:35px;height:29px;border:0;padding:0;background:transparent}.color-row span{font-size:10px;color:#9aa7ba}.muted-note{font-size:10px;color:#6f7c90;line-height:1.5}
+.modal-backdrop{position:fixed;inset:0;background:#03050acc;backdrop-filter:blur(7px);z-index:30;display:none;align-items:center;justify-content:center;padding:18px}.modal-backdrop.show{display:flex}.modal{width:min(520px,100%);max-height:min(78dvh,680px);display:flex;flex-direction:column;background:#111722;border:1px solid #354157;border-radius:16px;box-shadow:0 24px 90px #000b;overflow:hidden}.modal-head{padding:17px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.modal-head h3{margin:0;font-size:14px}.modal-body{padding:14px 17px;overflow:auto}.model-choice{width:100%;padding:12px;display:flex;align-items:center;gap:11px;text-align:left;margin-bottom:7px}.model-choice .file-icon{height:35px;width:35px;display:grid;place-items:center;background:#20263a;border-radius:9px}.model-choice strong{font-size:11px;display:block}.model-choice small{color:#8592a7;font-size:10px}.close-btn{width:30px;height:30px}.toast{position:fixed;bottom:50px;left:50%;transform:translate(-50%,14px);padding:10px 14px;background:#20283a;border:1px solid #39465d;border-radius:10px;color:#edf2fa;font-size:11px;z-index:50;opacity:0;pointer-events:none;transition:.2s;box-shadow:0 12px 30px #0008;max-width:calc(100vw - 24px);text-align:center}.toast.show{opacity:1;transform:translate(-50%,0)}.boot-warning{position:fixed;z-index:60;left:12px;right:12px;bottom:54px;max-width:650px;margin:auto;padding:14px 16px;background:#211a13;border:1px solid #72552e;border-radius:12px;color:#f4dfba;font-size:12px;line-height:1.55;box-shadow:0 18px 50px #0009}.boot-warning strong{display:block;font-size:13px;margin-bottom:4px}.boot-warning small{display:block;color:#c9b998;margin-top:5px}.hidden{display:none!important}
+@media(max-width:1050px){.workspace{grid-template-columns:220px minmax(0,1fr) 240px}.brand{min-width:150px}.file-note{display:none}}
+@media(max-width:780px){.right.mobile-open{display:flex;position:fixed;top:55px;right:0;bottom:29px;width:min(292px,calc(100vw - 135px));z-index:8;box-shadow:-18px 0 40px #0009}.topbar{height:55px;padding:0 9px;gap:8px}.brand{min-width:0}.brand-sub{display:none}.brand-name{font-size:12px}.top-actions{gap:5px}.btn{height:33px;padding:0 9px;font-size:10px}.top-actions .ghost.hide-mobile{display:none}.workspace{grid-template-columns:170px minmax(0,1fr)}.right{display:none}.left .panel-head{height:46px;padding:0 10px}.section{padding:10px 8px}.object-grid{gap:6px}.object-card{height:58px;padding:7px}.object-card .emoji{font-size:16px}.object-card .obj-name{font-size:9px}.panel-title{font-size:10px}.viewport-toolbar{height:43px;padding:0 8px}.view-label{font-size:9px}.view-hint{font-size:9px;top:8px;left:8px}.stat-pill{font-size:9px;padding:5px 7px}.bottom-bar{height:29px;padding:0 8px;font-size:9px}.status-right{display:none}}
+@media(max-width:520px){.workspace{grid-template-columns:126px minmax(0,1fr)}.brand-name{letter-spacing:1px}.logo{height:27px;width:27px}.btn.primary{padding:0 8px}.btn .button-long{display:none}.left .panel-head{padding:0 7px}.section{padding:9px 6px}.section-title{font-size:9px}.object-grid{grid-template-columns:1fr;gap:5px}.object-card{height:43px;flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;padding:6px 8px}.object-card .obj-name{font-size:9px}.object-card .emoji{font-size:15px;width:20px;text-align:center}.axiom-card{padding:8px}.axiom-card p{font-size:9px}.view-hint{max-width:calc(100% - 16px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tool-group{gap:1px;padding:2px}.tool-btn{width:29px;height:28px}.bottom-bar{font-size:8px}.status-left{gap:8px}}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand"><div class="logo">A</div><div><div class="brand-name">AXIOM</div><div class="brand-sub">3D STUDIO</div></div></div>
+    <div class="top-actions">
+      <button class="btn" id="importBtn">＋ <span class="button-long">Import</span></button>
+      <button class="btn ghost hide-mobile" id="duplicateBtn" title="Duplicate (Ctrl+D)">▣</button>
+      <button class="btn ghost" id="undoBtn" title="Undo (Ctrl+Z)">↶</button>
+      <button class="btn ghost" id="redoBtn" title="Redo (Ctrl+Y)">↷</button>
+      <div class="spacer"></div>
+      <span class="file-note">LOCAL EDITOR · YOUR FILES STAY ON DEVICE</span>
+      <button class="btn primary" id="exportGlbBtn">⇩ <span class="button-long">Export GLB</span></button>
+    </div>
+    <input id="fileInput" type="file" multiple accept=".glb,.gltf,.obj,.zip,.bin,.mtl,.png,.jpg,.jpeg,.webp" hidden />
+  </header>
+  <main class="workspace">
+    <aside class="panel left">
+      <div class="panel-head"><span class="panel-title">Object Library</span><span class="subtle" id="libraryCount">20</span></div>
+      <div class="scroll">
+        <div class="section">
+          <input class="search" id="objectSearch" placeholder="⌕  Search objects…" />
+        </div>
+        <div class="section"><div class="section-title">Add 3D Object</div><div class="object-grid" id="objectGrid"></div></div>
+        <div class="section">
+          <div class="section-title">AXIOM Core</div>
+          <div class="axiom-card"><strong>Exact 3D Boolean Engine</strong><p>Your uploaded C++ source, demo meshes and original binaries are preserved in the project package. It is included as a separate core tool.</p><div class="axiom-tag">M1–M6 · OBJ / STL / SPDM</div></div>
+        </div>
+      </div>
+    </aside>
+    <section class="center">
+      <div class="viewport-toolbar">
+        <div class="tool-group" aria-label="Transform mode">
+          <button class="tool-btn active" data-mode="translate" title="Move (W)">✥</button>
+          <button class="tool-btn" data-mode="rotate" title="Rotate (E)">⟳</button>
+          <button class="tool-btn" data-mode="scale" title="Scale (R)">⤢</button>
+        </div>
+        <div class="tool-group">
+          <button class="tool-btn" id="frameBtn" title="Focus selected (F)">⌖</button>
+          <button class="tool-btn" id="gridBtn" title="Toggle grid">▦</button>
+          <button class="tool-btn" id="scenePanelBtn" title="Show scene & properties">☷</button>
+        </div>
+        <span class="view-label">PERSPECTIVE · REALTIME VIEWPORT</span>
+      </div>
+      <div class="view-wrap" id="viewWrap">
+        <canvas id="viewport"></canvas>
+        <div class="overlay view-hint">Drag to orbit · Right-drag to pan · Scroll to zoom</div>
+        <div class="overlay view-stats"><span class="stat-pill" id="objectStat">0 OBJECTS</span><span class="stat-pill" id="fpsStat">WEBGL</span></div>
+        <div class="empty-state" id="emptyState"><div class="empty-inner"><div class="empty-icon">◇</div><h2>Your scene starts here</h2><p>Add a shape from the left library, or import a GLB, GLTF, OBJ or ZIP file to begin building.</p><div class="empty-keys">W Move　 E Rotate　 R Scale</div></div></div>
+      </div>
+      <div class="bottom-bar"><div class="status-left"><span><i class="dot"></i>WebGL Ready</span><span id="selectionStatus">No selection</span></div><div class="status-right"><span>UNIT: M</span><span id="vertexStatus">0 MESHES</span><span>AXIOM STUDIO</span></div></div>
+    </section>
+    <aside class="panel right">
+      <div class="panel-head"><span class="panel-title">Scene & Properties</span><span class="subtle" id="sceneCount">0</span></div>
+      <div class="scroll">
+        <div class="section" style="padding:0 0 9px"><div class="section-title" style="padding:13px 13px 0;margin-bottom:3px">Scene Outliner</div><div class="outliner" id="outliner"><div class="empty-list">No objects in scene yet.</div></div></div>
+        <div class="inspector" id="inspector">
+          <div class="group-label">SELECT AN OBJECT</div><div class="muted-note">Choose an object in the viewport or outliner to edit its transform and material.</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+</div>
+<div class="modal-backdrop" id="pickerBackdrop"><div class="modal"><div class="modal-head"><h3 id="pickerTitle">Choose a 3D model</h3><button class="close-btn" id="pickerClose">×</button></div><div class="modal-body" id="pickerChoices"></div></div></div>
+<div class="toast" id="toast"></div>
+<div class="boot-warning" id="startupError"><strong>Starting AXIOM 3D Studio…</strong>Three.js and ZIP support load from a public CDN, so keep internet access on. Open this folder through an HTTP preview/server (not <code>file://</code>).<small>If this message stays here, check the internet connection and make sure the browser supports WebGL 2.</small></div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { MTLLoader } from 'three/addons/loaders/MTLLoader.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
+import { TeapotGeometry } from 'three/addons/geometries/TeapotGeometry.js';
+import JSZip from 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm';
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('viewport');
+const viewWrap = $('viewWrap');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x090c12);
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 500);
+camera.position.set(6.5, 5.2, 8.2);
+const renderer = new THREE.WebGLRenderer({canvas, antialias:true, alpha:false, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, window.matchMedia('(max-width: 780px)').matches ? 1.2 : 1.45));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+renderer.shadowMap.enabled = false;
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true; orbit.dampingFactor = 0.075; orbit.target.set(0,0.9,0); orbit.minDistance = 1.5; orbit.maxDistance = 60;
+const transform = new TransformControls(camera, renderer.domElement);
+scene.add(transform.getHelper());
+transform.addEventListener('dragging-changed', e => { orbit.enabled = !e.value; });
+transform.addEventListener('mouseDown', () => pushHistory());
+transform.addEventListener('objectChange', () => { refreshInspectorValues(); });
+transform.addEventListener('mouseUp', () => { updateOutliner(); });
+const hemi = new THREE.HemisphereLight(0xc8d6ff,0x303747,2.0); scene.add(hemi);
+const keyLight = new THREE.DirectionalLight(0xffffff,2.5); keyLight.position.set(5,9,6); scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0x8b7bff,1.2); rimLight.position.set(-6,4,-5); scene.add(rimLight);
+const fillLight = new THREE.PointLight(0x62c5ff,35,24); fillLight.position.set(1,4,3); scene.add(fillLight);
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(500,500),new THREE.MeshStandardMaterial({color:0x0b1019,roughness:1,metalness:0}));
+floor.rotation.x=-Math.PI/2; floor.position.y=-0.035; floor.name='__editor_floor'; scene.add(floor);
+const grid = new THREE.GridHelper(40,40,0x3a4560,0x222c3d); grid.position.y=0.002; grid.material.transparent=true; grid.material.opacity=.45; scene.add(grid);
+const axes = new THREE.AxesHelper(1.25); axes.position.set(-5.5,.02,-5.5); scene.add(axes);
+
+const sceneObjects=[]; let selected=null; let selectedBox=null; let showGrid=true; let toastTimer=0;
+let history=[], redoHistory=[]; const MAX_HISTORY=40;
+const palette=[0x8d82ff,0x58c8b3,0x6da8ff,0xf0ae68,0xe17da6,0x9dca76,0x77d2e8,0xc3a0ff,0xe2c76f,0xd58f82];
+const defs=[
+ {id:'box',name:'Cube',icon:'◼',make:()=>new THREE.BoxGeometry(1.35,1.35,1.35)},
+ {id:'sphere',name:'Sphere',icon:'●',make:()=>new THREE.SphereGeometry(.78,32,22)},
+ {id:'cylinder',name:'Cylinder',icon:'▤',make:()=>new THREE.CylinderGeometry(.65,.65,1.5,32)},
+ {id:'cone',name:'Cone',icon:'▲',make:()=>new THREE.ConeGeometry(.78,1.55,32)},
+ {id:'torus',name:'Torus',icon:'◉',make:()=>new THREE.TorusGeometry(.62,.23,16,48)},
+ {id:'knot',name:'Torus Knot',icon:'♾',make:()=>new THREE.TorusKnotGeometry(.52,.18,100,14,2,3)},
+ {id:'plane',name:'Plane',icon:'▱',make:()=>new THREE.PlaneGeometry(1.8,1.8)},
+ {id:'ring',name:'Ring',icon:'◎',make:()=>new THREE.RingGeometry(.42,.78,48)},
+ {id:'icosa',name:'Icosahedron',icon:'⬡',make:()=>new THREE.IcosahedronGeometry(.85,0)},
+ {id:'dodeca',name:'Dodecahedron',icon:'⬢',make:()=>new THREE.DodecahedronGeometry(.85,0)},
+ {id:'octa',name:'Octahedron',icon:'◇',make:()=>new THREE.OctahedronGeometry(.92,0)},
+ {id:'tetra',name:'Tetrahedron',icon:'△',make:()=>new THREE.TetrahedronGeometry(1,0)},
+ {id:'capsule',name:'Capsule',icon:'▯',make:()=>new THREE.CapsuleGeometry(.48,.8,5,16)},
+ {id:'circle',name:'Circle',icon:'◯',make:()=>new THREE.CircleGeometry(.85,48)},
+ {id:'vase',name:'Vase',icon:'♜',make:()=>new THREE.LatheGeometry([new THREE.Vector2(.25,0),new THREE.Vector2(.42,.12),new THREE.Vector2(.58,.55),new THREE.Vector2(.5,.95),new THREE.Vector2(.32,1.28),new THREE.Vector2(.3,1.45)],40)},
+ {id:'star',name:'Star',icon:'☆',make:()=>extrudedStar()},
+ {id:'heart',name:'Heart',icon:'♡',make:()=>extrudedHeart()},
+ {id:'spiral',name:'Spiral Tube',icon:'〰',make:()=>spiralTube()},
+ {id:'teapot',name:'Teapot',icon:'♨',make:()=>new TeapotGeometry(.72,12,true,true,true,true,true)},
+ {id:'gear',name:'Gear',icon:'⚙',make:()=>extrudedGear()}
+];
+function mat(color){return new THREE.MeshStandardMaterial({color,roughness:.34,metalness:.24});}
+function extrudedStar(){const s=new THREE.Shape();for(let i=0;i<10;i++){const r=i%2===0?.95:.43,a=i*Math.PI/5-Math.PI/2,x=Math.cos(a)*r,y=Math.sin(a)*r;i===0?s.moveTo(x,y):s.lineTo(x,y)}s.closePath();return new THREE.ExtrudeGeometry(s,{depth:.28,bevelEnabled:true,bevelSegments:2,steps:1,bevelSize:.07,bevelThickness:.06});}
+function extrudedHeart(){const s=new THREE.Shape();s.moveTo(0,-.55);s.bezierCurveTo(-1.1,.1,-.9,1.1,0,.62);s.bezierCurveTo(.9,1.1,1.1,.1,0,-.55);return new THREE.ExtrudeGeometry(s,{depth:.28,bevelEnabled:true,bevelSegments:3,steps:1,bevelSize:.055,bevelThickness:.05});}
+function spiralTube(){const pts=[];for(let i=0;i<=100;i++){const t=i/100*Math.PI*5,r=.16+t*.075;pts.push(new THREE.Vector3(Math.cos(t)*r,(i/100)*1.4,Math.sin(t)*r))}return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts),180,.075,9,false);}
+function extrudedGear(){const s=new THREE.Shape();const n=12;for(let i=0;i<n*4;i++){const a=i/(n*4)*Math.PI*2;const q=i%4;const r=(q===0||q===3)?1.0:1.18;const x=Math.cos(a)*r,y=Math.sin(a)*r;i===0?s.moveTo(x,y):s.lineTo(x,y)}s.closePath();const h=new THREE.Path();h.absarc(0,0,.34,0,Math.PI*2,true);s.holes.push(h);return new THREE.ExtrudeGeometry(s,{depth:.24,bevelEnabled:true,bevelSegments:2,bevelSize:.045,bevelThickness:.045,curveSegments:24});}
+function makePrimitive(def){const geometry=def.make();const material=mat(palette[sceneObjects.length%palette.length]);if(def.id==='plane'||def.id==='circle'||def.id==='ring')material.side=THREE.DoubleSide;const mesh=new THREE.Mesh(geometry,material);mesh.name=def.name;mesh.castShadow=false;mesh.receiveShadow=false;if(['plane','circle','ring','star','heart','gear'].includes(def.id)){mesh.rotation.x=-Math.PI/2;if(def.id==='star'||def.id==='heart'||def.id==='gear')mesh.rotation.x=0;}return mesh;}
+function setStatus(){ $('objectStat').textContent=`${sceneObjects.length} OBJECT${sceneObjects.length===1?'':'S'}`; $('sceneCount').textContent=sceneObjects.length; $('emptyState').classList.toggle('hidden',sceneObjects.length>0); $('vertexStatus').textContent=`${countMeshes()} MESHES`; }
+function countMeshes(){let n=0;sceneObjects.forEach(o=>o.traverse(c=>{if(c.isMesh)n++}));return n;}
+function toast(msg){const el=$('toast');el.textContent=msg;el.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),2400);}
+function captureState(){return sceneObjects.map(o=>{const materials=[];o.traverse(c=>{if(c.isMesh&&c.material){const list=Array.isArray(c.material)?c.material:[c.material];list.forEach(m=>{if(m&&m.color)materials.push({material:m,color:m.color.getHex()});});}});return {o,position:o.position.toArray(),quaternion:o.quaternion.toArray(),scale:o.scale.toArray(),visible:o.visible,name:o.name,materials};});}
+function pushHistory(){history.push(captureState());if(history.length>MAX_HISTORY)history.shift();redoHistory=[];updateHistoryButtons();}
+function restoreState(state){transform.detach();if(selectedBox){scene.remove(selectedBox);selectedBox.geometry.dispose();selectedBox.material.dispose();selectedBox=null;}sceneObjects.forEach(o=>scene.remove(o));sceneObjects.length=0;for(const s of state){s.o.position.fromArray(s.position);s.o.quaternion.fromArray(s.quaternion);s.o.scale.fromArray(s.scale);s.o.visible=s.visible;s.o.name=s.name;(s.materials||[]).forEach(entry=>{if(entry.material?.color)entry.material.color.setHex(entry.color);});scene.add(s.o);sceneObjects.push(s.o);}selectObject(sceneObjects[sceneObjects.length-1]||null);updateOutliner();setStatus();}
+function undo(){if(!history.length)return;redoHistory.push(captureState());restoreState(history.pop());updateHistoryButtons();toast('Undo complete');}
+function redo(){if(!redoHistory.length)return;history.push(captureState());restoreState(redoHistory.pop());updateHistoryButtons();toast('Redo complete');}
+function updateHistoryButtons(){$('undoBtn').disabled=!history.length;$('redoBtn').disabled=!redoHistory.length;}
+function addObject(obj,historyBefore=true){if(historyBefore)pushHistory();scene.add(obj);sceneObjects.push(obj);selectObject(obj);updateOutliner();setStatus();focusObject(obj);}
+function addPrimitive(def){const obj=makePrimitive(def);obj.position.set((sceneObjects.length%4-1.5)*.85,.8,Math.floor(sceneObjects.length/4)*.35);addObject(obj);toast(`${def.name} added`);}
+function selectObject(obj){selected=obj;transform.detach();if(selectedBox){scene.remove(selectedBox);selectedBox.geometry.dispose();selectedBox.material.dispose();selectedBox=null;}if(obj){transform.attach(obj);selectedBox=new THREE.BoxHelper(obj,0x9b8dff);scene.add(selectedBox);}updateOutliner();syncInspector();$('selectionStatus').textContent=obj?`Selected: ${obj.name}`:'No selection';}
+function findSceneRoot(o){let current=o;while(current&&current.parent&&current.parent!==scene)current=current.parent;return sceneObjects.includes(current)?current:null;}
+function updateOutliner(){const root=$('outliner');root.innerHTML='';if(!sceneObjects.length){root.innerHTML='<div class="empty-list">No objects in scene yet.</div>';setStatus();return;}sceneObjects.forEach((o,i)=>{const row=document.createElement('div');row.className='outliner-item'+(o===selected?' selected':'');row.innerHTML=`<span class="tree-icon">${o.isMesh?'◈':'▣'}</span><span class="tree-name"></span><span class="tree-vis">${o.visible?'●':'○'}</span>`;row.querySelector('.tree-name').textContent=o.name||`Object ${i+1}`;row.addEventListener('click',()=>selectObject(o));root.appendChild(row);});setStatus();}
+function syncInspector(){const box=$('inspector');if(!selected){box.innerHTML='<div class="group-label">SELECT AN OBJECT</div><div class="muted-note">Choose an object in the viewport or outliner to edit its transform and material.</div>';return;}const p=selected.position,r=selected.rotation,s=selected.scale;box.innerHTML=`<div class="group-label">OBJECT</div><div class="field"><label>Name</label><input id="propName" type="text" /></div><div class="inspector-actions"><button id="propDuplicate">Duplicate</button><button id="propDelete" class="btn-danger">Delete</button></div><div class="group-label">POSITION</div><div class="field-row">${axisInput('posX','X',p.x)}${axisInput('posY','Y',p.y)}${axisInput('posZ','Z',p.z)}</div><div class="group-label">ROTATION · DEGREES</div><div class="field-row">${axisInput('rotX','X',THREE.MathUtils.radToDeg(r.x))}${axisInput('rotY','Y',THREE.MathUtils.radToDeg(r.y))}${axisInput('rotZ','Z',THREE.MathUtils.radToDeg(r.z))}</div><div class="group-label">SCALE</div><div class="field-row">${axisInput('scaleX','X',s.x)}${axisInput('scaleY','Y',s.y)}${axisInput('scaleZ','Z',s.z)}</div><div class="group-label">MATERIAL</div><div class="color-row"><input id="propColor" type="color" value="#8d82ff" /><span>Base color · Mesh materials</span></div><div class="muted-note" style="margin-top:12px">Use the viewport gizmo or enter exact values above. Hold Shift while dragging for slower movement.</div>`;
+$('propName').value=selected.name;$('propName').addEventListener('change',()=>{pushHistory();selected.name=$('propName').value.trim()||'Object';updateOutliner();$('selectionStatus').textContent=`Selected: ${selected.name}`;});
+$('propDuplicate').addEventListener('click',duplicateSelected);$('propDelete').addEventListener('click',deleteSelected);
+[['posX','x','position'],['posY','y','position'],['posZ','z','position'],['rotX','x','rotation'],['rotY','y','rotation'],['rotZ','z','rotation'],['scaleX','x','scale'],['scaleY','y','scale'],['scaleZ','z','scale']].forEach(([id,axis,kind])=>{const el=$(id);el.addEventListener('focus',()=>pushHistory(),{once:true});el.addEventListener('change',()=>{const v=Number(el.value);if(!Number.isFinite(v))return;if(kind==='rotation')selected.rotation[axis]=THREE.MathUtils.degToRad(v);else selected[kind][axis]=v; if(kind==='scale'&&selected.scale[axis]===0)selected.scale[axis]=.001;syncInspector();if(selectedBox)selectedBox.update();});});
+$('propColor').value='#'+getFirstMaterialColor(selected).toString(16).padStart(6,'0');$('propColor').addEventListener('focus',()=>pushHistory(),{once:true});$('propColor').addEventListener('input',e=>{const color=new THREE.Color(e.target.value);selected.traverse(c=>{if(c.isMesh&&c.material){const materials=Array.isArray(c.material)?c.material:[c.material];materials.forEach(m=>{if(m.color)m.color.copy(color)})}})});
+}
+function axisInput(id,label,value){return `<div class="field"><label>${label}</label><input id="${id}" type="number" step="0.01" value="${Number(value).toFixed(2)}" /></div>`;}
+function refreshInspectorValues(){if(!selected)return;const values={posX:selected.position.x,posY:selected.position.y,posZ:selected.position.z,rotX:THREE.MathUtils.radToDeg(selected.rotation.x),rotY:THREE.MathUtils.radToDeg(selected.rotation.y),rotZ:THREE.MathUtils.radToDeg(selected.rotation.z),scaleX:selected.scale.x,scaleY:selected.scale.y,scaleZ:selected.scale.z};for(const [id,value] of Object.entries(values)){const field=$(id);if(field&&document.activeElement!==field)field.value=Number(value).toFixed(2);}}
+function getFirstMaterialColor(obj){let color=0x8d82ff,found=false;obj.traverse(c=>{if(!found&&c.isMesh&&c.material){const list=Array.isArray(c.material)?c.material:[c.material];const first=list.find(m=>m&&m.color);if(first){color=first.color.getHex();found=true;}}});return color;}
+function deleteSelected(){if(!selected)return;pushHistory();const old=selected;scene.remove(old);const i=sceneObjects.indexOf(old);if(i>=0)sceneObjects.splice(i,1);selectObject(null);updateOutliner();setStatus();toast('Object deleted');}
+function duplicateSelected(){if(!selected)return;pushHistory();const copy=selected.clone(true);copy.traverse(c=>{if(c.isMesh&&c.material){c.material=Array.isArray(c.material)?c.material.map(m=>m.clone()):c.material.clone();}});copy.name=`${selected.name} copy`;copy.position.x+=.55;copy.position.z+=.35;scene.add(copy);sceneObjects.push(copy);selectObject(copy);updateOutliner();toast('Object duplicated');}
+function setMode(mode){transform.setMode(mode);document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));}
+function focusObject(obj){if(!obj)return;const b=new THREE.Box3().setFromObject(obj);if(b.isEmpty())return;const center=b.getCenter(new THREE.Vector3());const size=b.getSize(new THREE.Vector3());const maxDim=Math.max(size.x,size.y,size.z,1);orbit.target.copy(center);camera.position.copy(center).add(new THREE.Vector3(maxDim*1.8,maxDim*1.15,maxDim*2.0));camera.near=Math.max(.01,maxDim/1000);camera.far=Math.max(500,maxDim*30);camera.updateProjectionMatrix();orbit.update();}
+function focusAll(){if(!sceneObjects.length){camera.position.set(6.5,5.2,8.2);orbit.target.set(0,.9,0);orbit.update();return;}const b=new THREE.Box3();sceneObjects.forEach(o=>b.expandByObject(o));const c=b.getCenter(new THREE.Vector3()),size=b.getSize(new THREE.Vector3());const d=Math.max(size.x,size.y,size.z,2);orbit.target.copy(c);camera.position.copy(c).add(new THREE.Vector3(d*1.55,d*1.0,d*1.8));orbit.update();}
+function normalizeImported(obj){const b=new THREE.Box3().setFromObject(obj);if(b.isEmpty())return;const size=b.getSize(new THREE.Vector3()),center=b.getCenter(new THREE.Vector3());const max=Math.max(size.x,size.y,size.z);if(max>0){obj.position.sub(center);obj.scale.multiplyScalar(2.2/max);const nb=new THREE.Box3().setFromObject(obj);obj.position.y-=nb.min.y;}}
+function addImported(obj,name){obj.name=name||obj.name||'Imported Model';normalizeImported(obj);obj.traverse(c=>{if(c.isMesh){c.castShadow=false;c.receiveShadow=false;if(!c.material)c.material=mat(0x8d82ff);if(c.geometry&&!c.geometry.attributes.normal)c.geometry.computeVertexNormals();}});addObject(obj);toast(`${obj.name} imported`);}
+function resize(){const w=Math.max(1,viewWrap.clientWidth),h=Math.max(1,viewWrap.clientHeight);renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();}
+if('ResizeObserver' in window){new ResizeObserver(resize).observe(viewWrap);}else{window.addEventListener('resize',resize,{passive:true});}resize();
+
+// 3D pointer selection. Gizmo interaction remains owned by TransformControls.
+let downPoint=null;let pointerDragged=false;
+canvas.addEventListener('pointerdown',e=>{downPoint={x:e.clientX,y:e.clientY};pointerDragged=false;});
+canvas.addEventListener('pointermove',e=>{if(downPoint&&Math.hypot(e.clientX-downPoint.x,e.clientY-downPoint.y)>5)pointerDragged=true;});
+canvas.addEventListener('pointerup',e=>{if(!downPoint||pointerDragged||transform.dragging){downPoint=null;return;}const rect=canvas.getBoundingClientRect();const pointer=new THREE.Vector2(((e.clientX-rect.left)/rect.width)*2-1,-((e.clientY-rect.top)/rect.height)*2+1);const ray=new THREE.Raycaster();ray.setFromCamera(pointer,camera);const hits=ray.intersectObjects(sceneObjects,true);selectObject(hits.length?findSceneRoot(hits[0].object):null);downPoint=null;});
+canvas.addEventListener('dblclick',()=>{if(selected)focusObject(selected)});
+
+// Add 20 distinct editable objects.
+function renderLibrary(filter=''){const gridEl=$('objectGrid');gridEl.innerHTML='';const list=defs.filter(d=>d.name.toLowerCase().includes(filter.toLowerCase()));list.forEach(d=>{const btn=document.createElement('button');btn.className='object-card';btn.innerHTML=`<span class="emoji">${d.icon}</span><span class="obj-name"></span>`;btn.querySelector('.obj-name').textContent=d.name;btn.title=`Add ${d.name}`;btn.addEventListener('click',()=>addPrimitive(d));gridEl.appendChild(btn);});$('libraryCount').textContent=list.length;}
+renderLibrary();$('objectSearch').addEventListener('input',e=>renderLibrary(e.target.value));
+
+document.querySelectorAll('[data-mode]').forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.mode)));
+$('gridBtn').addEventListener('click',()=>{showGrid=!showGrid;grid.visible=showGrid;$('gridBtn').classList.toggle('active',showGrid)});
+$('scenePanelBtn').addEventListener('click',()=>{const panel=document.querySelector('.right');panel.classList.toggle('mobile-open');$('scenePanelBtn').classList.toggle('active',panel.classList.contains('mobile-open'));});
+$('frameBtn').addEventListener('click',()=>selected?focusObject(selected):focusAll());
+$('duplicateBtn').addEventListener('click',duplicateSelected);$('undoBtn').addEventListener('click',undo);$('redoBtn').addEventListener('click',redo);
+$('importBtn').addEventListener('click',()=>$('fileInput').click());$('fileInput').addEventListener('change',async e=>{const files=[...e.target.files];e.target.value='';if(files.length)await handleFiles(files);});
+$('exportGlbBtn').addEventListener('click',()=>exportScene('glb'));
+
+function openPicker(title,items,onPick){$('pickerTitle').textContent=title;const choices=$('pickerChoices');choices.innerHTML='';items.forEach(item=>{const btn=document.createElement('button');btn.className='model-choice';btn.innerHTML='<span class="file-icon">◈</span><span style="min-width:0;flex:1"><strong></strong><small></small></span><span>›</span>';btn.querySelector('strong').textContent=item.name;btn.querySelector('small').textContent=item.detail||item.ext.toUpperCase()+' model';btn.addEventListener('click',async()=>{$('pickerBackdrop').classList.remove('show');try{await onPick(item);}catch(err){console.error(err);toast('Import failed: '+(err.message||'check model files'));}});choices.appendChild(btn);});$('pickerBackdrop').classList.add('show');}
+$('pickerClose').addEventListener('click',()=>$('pickerBackdrop').classList.remove('show'));$('pickerBackdrop').addEventListener('click',e=>{if(e.target===$('pickerBackdrop'))$('pickerBackdrop').classList.remove('show')});
+const supported=['.glb','.gltf','.obj'];
+const assetExtensions=new Set(['.mtl','.bin','.png','.jpg','.jpeg','.webp','.gif','.bmp']);
+function extOf(name){const i=name.lastIndexOf('.');return i>=0?name.slice(i).toLowerCase():'';}
+async function handleFiles(files){try{const zip=files.find(f=>extOf(f.name)==='.zip');if(zip){await handleZip(zip);return;}const models=files.filter(f=>supported.includes(extOf(f.name)));if(!models.length){toast('Choose a GLB, GLTF, OBJ or ZIP file');return;}if(models.length===1){await loadDirectModel(models[0],files);return;}openPicker('Choose a model to import',models.map(f=>({name:f.name,ext:extOf(f.name),file:f,detail:`${(f.size/1024/1024).toFixed(2)} MB`})),item=>loadDirectModel(item.file,files));}catch(err){console.error(err);toast('Import failed: '+(err.message||'unknown error'));}}
+async function handleZip(file){if(file.size>350*1024*1024){throw new Error('ZIP is over 350 MB. Please use a smaller archive on mobile.');}toast('Opening ZIP archive…');const zip=await JSZip.loadAsync(file);const paths=Object.keys(zip.files).filter(p=>!zip.files[p].dir&&!p.startsWith('__MACOSX/')&&!p.split('/').pop().startsWith('._')&&supported.includes(extOf(p)));if(!paths.length){toast('No GLB, GLTF or OBJ model found in ZIP');return;}const items=paths.map(path=>({name:path.split('/').pop(),path,ext:extOf(path),detail:path}));openPicker(`Choose model · ${paths.length} found`,items,async item=>{try{await loadZipModel(zip,item.path)}catch(err){console.error(err);toast('ZIP model failed: '+(err.message||'check model files'));}});}
+async function buildAssetMap(fileEntries){const exact=new Map(),base=new Map(),revokers=[];for(const [path,blob] of fileEntries){const url=URL.createObjectURL(blob);revokers.push(url);const key=path.replace(/\\/g,'/').toLowerCase();exact.set(key,url);const name=key.split('/').pop();if(!base.has(name))base.set(name,url);}return {exact,base,revokers};}
+function createManager(assets){const manager=new THREE.LoadingManager();manager.setURLModifier(url=>{if(/^(data:|blob:|https?:\/\/)/i.test(url))return url;let clean=url.split(/[?#]/)[0];try{clean=decodeURIComponent(clean)}catch{}clean=clean.replace(/\\/g,'/');try{clean=new URL(clean,'https://axiom.invalid/').pathname.replace(/^\/+/,'' );}catch{clean=clean.replace(/^\.\//,'');}clean=clean.toLowerCase();const exact=assets.exact.get(clean);if(exact)return exact;const base=assets.base.get(clean.split('/').pop());return base||url;});return manager;}
+async function loadGLTFFromBlob(blob,name,assets,basePath=''){const manager=createManager(assets);const loader=new GLTFLoader(manager);const buffer=await blob.arrayBuffer();const gltf=await loader.parseAsync(buffer,basePath);addImported(gltf.scene||gltf.scenes[0],name.replace(/\.(glb|gltf)$/i,''));}
+async function loadOBJFromBlob(blob,name,assets,mtlBlob=null,mtlName=''){const manager=createManager(assets);const text=await blob.text();const loader=new OBJLoader(manager);let obj;if(mtlBlob){const mtlloader=new MTLLoader(manager);const mtlPath=mtlName&&mtlName.includes('/')?mtlName.slice(0,mtlName.lastIndexOf('/')+1):'';const materials=mtlloader.parse(await mtlBlob.text(),mtlPath);materials.preload();loader.setMaterials(materials);}obj=loader.parse(text);addImported(obj,name.replace(/\.obj$/i,''));}
+function chooseMtlPath(objPath,objText,availablePaths){const folder=objPath.includes('/')?objPath.slice(0,objPath.lastIndexOf('/')+1):'';const declared=(objText.match(/^\s*mtllib\s+(.+)$/mi)||[])[1]?.trim().replace(/^['\"]|['\"]$/g,'');if(declared){const candidate=(folder+declared).replace(/\\/g,'/');const exact=availablePaths.find(p=>p.toLowerCase()===candidate.toLowerCase());if(exact)return exact;const byName=availablePaths.find(p=>p.split('/').pop().toLowerCase()===declared.split('/').pop().toLowerCase());if(byName)return byName;}const base=objPath.split('/').pop().replace(/\.obj$/i,'').toLowerCase();const sameFolder=availablePaths.find(p=>p.slice(0,p.lastIndexOf('/')+1).toLowerCase()===folder.toLowerCase()&&p.split('/').pop().replace(/\.mtl$/i,'').toLowerCase()===base);if(sameFolder)return sameFolder;const local=availablePaths.filter(p=>p.slice(0,p.lastIndexOf('/')+1).toLowerCase()===folder.toLowerCase());return local.length===1?local[0]:null;}
+async function loadZipModel(zip,path){const files=Object.keys(zip.files).filter(p=>!zip.files[p].dir);const entryBlobs=[];for(const p of files){const ext=extOf(p);if(p===path||assetExtensions.has(ext)){const blob=await zip.file(p).async('blob');entryBlobs.push([p,blob]);}}const assets=await buildAssetMap(entryBlobs);const modelBlob=await zip.file(path).async('blob');try{const ext=extOf(path);if(ext==='.obj'){const objText=await modelBlob.text();const mtlPath=chooseMtlPath(path,objText,files.filter(p=>extOf(p)==='.mtl'));const mtl=mtlPath?await zip.file(mtlPath).async('blob'):null;await loadOBJFromBlob(new Blob([objText],{type:'text/plain'}),path.split('/').pop(),assets,mtl,mtlPath||'');}else{const folder=path.includes('/')?path.slice(0,path.lastIndexOf('/')+1):'';await loadGLTFFromBlob(modelBlob,path.split('/').pop(),assets,folder);}}finally{setTimeout(()=>assets.revokers.forEach(URL.revokeObjectURL),30000);}}
+async function loadDirectModel(file,allFiles){const ext=extOf(file.name);const otherFiles=allFiles.filter(f=>f!==file);const entries=otherFiles.filter(f=>assetExtensions.has(extOf(f.name))).map(f=>[f.name,f]);entries.push([file.name,file]);const assets=await buildAssetMap(entries);try{if(ext==='.obj'){const objText=await file.text();const mtlFileName=chooseMtlPath(file.name,objText,otherFiles.filter(f=>extOf(f)==='.mtl').map(f=>f.name));const mtl=mtlFileName?otherFiles.find(f=>f.name===mtlFileName):null;await loadOBJFromBlob(new Blob([objText],{type:'text/plain'}),file.name,assets,mtl||null,mtl?.name||'');}else{await loadGLTFFromBlob(file,file.name,assets,'');}}finally{setTimeout(()=>assets.revokers.forEach(URL.revokeObjectURL),30000);}}
+
+async function exportScene(format){if(!sceneObjects.length){toast('Add an object before exporting');return;}const root=new THREE.Group();root.name='AXIOM Scene';sceneObjects.forEach(o=>root.add(o.clone(true)));const stamp=new Date().toISOString().slice(0,10);if(format==='obj'){try{const result=new OBJExporter().parse(root);downloadBlob(new Blob([result],{type:'text/plain'}),`axiom-scene-${stamp}.obj`);toast('OBJ exported');}catch(e){toast('OBJ export failed: '+e.message);}return;}toast('Preparing GLB export…');try{const result=await new GLTFExporter().parseAsync(root,{binary:true,onlyVisible:true,maxTextureSize:1024});downloadBlob(new Blob([result],{type:'model/gltf-binary'}),`axiom-scene-${stamp}.glb`);toast('GLB exported successfully');}catch(e){console.error(e);toast('GLB export failed: '+(e.message||'unknown error'));}}
+function downloadBlob(blob,name){const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);}
+
+window.addEventListener('keydown',e=>{const tag=document.activeElement?.tagName;if(['INPUT','TEXTAREA'].includes(tag))return;if(e.ctrlKey&&e.key.toLowerCase()==='z'){e.preventDefault();undo();return;}if(e.ctrlKey&&e.key.toLowerCase()==='y'){e.preventDefault();redo();return;}if(e.ctrlKey&&e.key.toLowerCase()==='d'){e.preventDefault();duplicateSelected();return;}if(e.key==='Delete'||e.key==='Backspace'){deleteSelected();return;}if(e.key.toLowerCase()==='w')setMode('translate');if(e.key.toLowerCase()==='e')setMode('rotate');if(e.key.toLowerCase()==='r')setMode('scale');if(e.key.toLowerCase()==='f'){selected?focusObject(selected):focusAll();}});
+let frames=0,lastFps=performance.now(),animationFrameId=0;
+function animate(){if(document.hidden){animationFrameId=0;return;}animationFrameId=requestAnimationFrame(animate);orbit.update();if(selectedBox)selectedBox.update();renderer.render(scene,camera);frames++;const now=performance.now();if(now-lastFps>1000){$('fpsStat').textContent=`${Math.round(frames*1000/(now-lastFps))} FPS`;frames=0;lastFps=now;}}
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(animationFrameId)cancelAnimationFrame(animationFrameId);animationFrameId=0;}else if(!animationFrameId){animate();}});
+animate();updateHistoryButtons();setStatus();$('startupError').classList.add('hidden');
+
+// Start with a useful camera angle and keep all uploaded project files local to the browser.
+window.addEventListener('beforeunload',()=>{});
+</script>
+</body>
+</html>
